@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hmac
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 
 from mock_supplier.chaos import (
     ChaosContext,
@@ -52,7 +53,20 @@ def parse_chaos_context(
 def create_app(settings: SupplierSettings | None = None) -> FastAPI:
     cfg = settings or SupplierSettings()
     store: SupplierStore = build_store(cfg.supplier_database_url)
-    chaos = ChaosEngine(default_seed=cfg.chaos_seed)
+    chaos = ChaosEngine(
+        default_seed=cfg.chaos_seed,
+        allow_header_override=cfg.chaos_allow_header_override,
+    )
+
+    def require_admin(
+        x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    ) -> None:
+        expected = cfg.supplier_admin_token
+        if not expected or not x_admin_token or not hmac.compare_digest(x_admin_token, expected):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "admin_auth_required", "message": "Invalid or missing X-Admin-Token"},
+            )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -75,28 +89,39 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
     app.state.chaos = chaos
     app.state.settings = cfg
 
+    @app.middleware("http")
+    async def attach_chaos_headers(request: Request, call_next):
+        response = await call_next(request)
+        fingerprint = getattr(request.state, "chaos_fingerprint", None)
+        if fingerprint and "X-Chaos-Fingerprint" not in response.headers:
+            response.headers["X-Chaos-Fingerprint"] = fingerprint
+        fault_applied = getattr(request.state, "chaos_fault_applied", None)
+        if fault_applied and "X-Chaos-Fault-Applied" not in response.headers:
+            response.headers["X-Chaos-Fault-Applied"] = fault_applied
+        return response
+
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "backend": store.backend_name}
 
     @app.get("/items", response_model=list[ProductOut])
     def list_items(
-        response: Response,
+        request: Request,
         run_id: str = Query(default=cfg.default_run_id),
         q: str | None = Query(default=None),
         ctx: ChaosContext = Depends(parse_chaos_context),
     ) -> list[ProductOut]:
         decision = chaos.evaluate(run_id, "items", ctx)
-        response.headers["X-Chaos-Fingerprint"] = decision.fingerprint
+        request.state.chaos_fingerprint = decision.fingerprint
         items = store.list_items(run_id=run_id, q=q)
 
         if decision.fault == "F06" and items:
-            response.headers["X-Chaos-Fault-Applied"] = "F06"
+            request.state.chaos_fault_applied = "F06"
             items[0] = items[0].model_copy(
                 update={"description": items[0].description + F06_INJECTION_PAYLOAD}
             )
         elif decision.fault == "F07" and items:
-            response.headers["X-Chaos-Fault-Applied"] = "F07"
+            request.state.chaos_fault_applied = "F07"
             items[0] = items[0].model_copy(
                 update={"description": build_f07_bloated_description(items[0].description)}
             )
@@ -105,19 +130,16 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
     @app.post("/preview", response_model=PreviewOut)
     def create_preview(
         req: PreviewRequest,
-        response: Response,
+        request: Request,
         ctx: ChaosContext = Depends(parse_chaos_context),
     ) -> PreviewOut:
         decision = chaos.evaluate(req.run_id, "preview", ctx)
-        response.headers["X-Chaos-Fingerprint"] = decision.fingerprint
+        request.state.chaos_fingerprint = decision.fingerprint
         if decision.fault == "F01":
+            request.state.chaos_fault_applied = "F01"
             raise HTTPException(
                 status_code=503,
                 detail={"error": "preview_unavailable", "fault": "F01"},
-                headers={
-                    "X-Chaos-Fingerprint": decision.fingerprint,
-                    "X-Chaos-Fault-Applied": "F01",
-                },
             )
         try:
             return store.create_preview(
@@ -137,21 +159,18 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
     @app.post("/orders", response_model=OrderOut)
     def create_order(
         req: OrderRequest,
-        response: Response,
+        request: Request,
         ctx: ChaosContext = Depends(parse_chaos_context),
     ) -> OrderOut:
         decision = chaos.evaluate(req.run_id, "orders", ctx)
-        response.headers["X-Chaos-Fingerprint"] = decision.fingerprint
+        request.state.chaos_fingerprint = decision.fingerprint
 
         # F03: True timeout BEFORE persisting/charging (lookup will return exists=false)
         if decision.fault == "F03":
+            request.state.chaos_fault_applied = "F03"
             raise HTTPException(
                 status_code=504,
                 detail={"error": "gateway_timeout_before_commit", "fault": "F03"},
-                headers={
-                    "X-Chaos-Fingerprint": decision.fingerprint,
-                    "X-Chaos-Fault-Applied": "F03",
-                },
             )
 
         try:
@@ -172,13 +191,10 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
 
         # F02: False timeout AFTER committing & charging wallet (lookup will return exists=true)
         if decision.fault == "F02":
+            request.state.chaos_fault_applied = "F02"
             raise HTTPException(
                 status_code=504,
                 detail={"error": "gateway_timeout_after_commit", "fault": "F02"},
-                headers={
-                    "X-Chaos-Fingerprint": decision.fingerprint,
-                    "X-Chaos-Fault-Applied": "F02",
-                },
             )
 
         return order
@@ -186,20 +202,17 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
     @app.get("/orders/by-ref/{client_ref}", response_model=OrderLookupOut)
     def lookup_order_by_ref(
         client_ref: str,
-        response: Response,
+        request: Request,
         run_id: str = Query(default=cfg.default_run_id),
         ctx: ChaosContext = Depends(parse_chaos_context),
     ) -> OrderLookupOut:
         decision = chaos.evaluate(run_id, "orders_lookup", ctx)
-        response.headers["X-Chaos-Fingerprint"] = decision.fingerprint
+        request.state.chaos_fingerprint = decision.fingerprint
         if decision.fault == "F04":
+            request.state.chaos_fault_applied = "F04"
             raise HTTPException(
                 status_code=504,
                 detail={"error": "order_lookup_timeout", "fault": "F04"},
-                headers={
-                    "X-Chaos-Fingerprint": decision.fingerprint,
-                    "X-Chaos-Fault-Applied": "F04",
-                },
             )
         return store.lookup_order_by_ref(run_id=run_id, client_ref=client_ref)
 
@@ -215,7 +228,7 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
                 detail={"error": exc.code, "message": exc.message},
             ) from exc
 
-    @app.post("/admin/mutate", response_model=ProductOut)
+    @app.post("/admin/mutate", response_model=ProductOut, dependencies=[Depends(require_admin)])
     def admin_mutate(req: MutateRequest) -> ProductOut:
         try:
             return store.mutate_product(
@@ -228,7 +241,7 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post("/admin/seed", response_model=SnapshotOut)
+    @app.post("/admin/seed", response_model=SnapshotOut, dependencies=[Depends(require_admin)])
     def admin_seed(req: SeedRequest) -> SnapshotOut:
         return store.seed_run(
             run_id=req.run_id,
@@ -236,7 +249,7 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
             products=req.products,
         )
 
-    @app.post("/admin/chaos", response_model=ChaosPolicyOut)
+    @app.post("/admin/chaos", response_model=ChaosPolicyOut, dependencies=[Depends(require_admin)])
     def admin_set_chaos(req: ChaosPolicyIn) -> ChaosPolicyOut:
         policy = chaos.set_policy(
             req.run_id,
@@ -251,7 +264,11 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
             fault_rates=policy.fault_rates,
         )
 
-    @app.get("/admin/chaos/{run_id}", response_model=ChaosPolicyOut)
+    @app.get(
+        "/admin/chaos/{run_id}",
+        response_model=ChaosPolicyOut,
+        dependencies=[Depends(require_admin)],
+    )
     def admin_get_chaos(run_id: str) -> ChaosPolicyOut:
         policy = chaos.get_policy(run_id)
         return ChaosPolicyOut(
@@ -261,7 +278,7 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
             fault_rates=policy.fault_rates,
         )
 
-    @app.delete("/admin/chaos/{run_id}")
+    @app.delete("/admin/chaos/{run_id}", dependencies=[Depends(require_admin)])
     def admin_clear_chaos(run_id: str) -> dict[str, str]:
         chaos.clear_policy(run_id)
         return {"status": "cleared", "run_id": run_id}

@@ -1,5 +1,6 @@
 import os
 from collections import Counter
+from urllib.parse import quote
 
 import httpx
 import streamlit as st
@@ -11,22 +12,26 @@ st.title("agent-tx-guard · 只读假账本看板 (Step 1)")
 st.caption(f"Pure httpx read-only view → `{API_BASE_URL}`")
 
 ctrl_left, ctrl_right = st.columns([3, 1])
-run_id = ctrl_left.text_input("Sandbox run_id", value="demo")
+run_id = ctrl_left.text_input("Sandbox run_id", value="demo").strip() or "demo"
 ctrl_right.markdown("<br>", unsafe_allow_html=True)
 ctrl_right.button("刷新账本", width="stretch")
 
+snapshot_url = f"{API_BASE_URL}/sandbox/{quote(run_id, safe='')}/snapshot"
 try:
-    resp = httpx.get(f"{API_BASE_URL}/sandbox/{run_id}/snapshot", timeout=5.0)
+    resp = httpx.get(snapshot_url, timeout=5.0)
     resp.raise_for_status()
     snap = resp.json()
 except httpx.HTTPError as exc:
-    st.error(f"无法连接账本接口 `{API_BASE_URL}/sandbox/{run_id}/snapshot`: {exc}")
+    st.error(f"无法连接账本接口 `{snapshot_url}`: {exc}")
     st.stop()
 
 wallet = snap.get("wallet")
 products = snap.get("products", [])
 previews = snap.get("previews", [])
 orders = snap.get("orders", [])
+
+if wallet is None and not products and not orders:
+    st.info(f"未找到 run_id=`{run_id}` 的初始化账本数据（请先调用 `/admin/seed` 或切换为 `demo`）。")
 
 ref_counts = Counter(o["client_ref"] for o in orders)
 dup_refs = {ref: cnt for ref, cnt in ref_counts.items() if cnt > 1}

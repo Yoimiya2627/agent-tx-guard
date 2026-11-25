@@ -1,7 +1,10 @@
 from datetime import datetime
 from decimal import Decimal
+import math
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from mock_supplier.chaos import ALL_CHAOS_FAULTS, ENDPOINT_FAULTS
 
 
 class ProductOut(BaseModel):
@@ -109,12 +112,66 @@ class ChaosPolicyIn(BaseModel):
     seed: str | None = None
     exact_faults: dict[str, str] = Field(
         default_factory=dict,
-        description='Map "<endpoint>:<call_seq>" or "<endpoint>:*" to fault code (F01..F07).',
+        description='Map "<endpoint>:<call_seq>" or "<endpoint>:*" to valid fault code.',
     )
     fault_rates: dict[str, float] = Field(
         default_factory=dict,
-        description='Map fault code (F01..F07) to trigger probability in [0.0, 1.0].',
+        description="Map valid fault code (F01..F04, F06..F07) to rate in [0.0, 1.0].",
     )
+
+    @model_validator(mode="after")
+    def validate_chaos_rules(self) -> "ChaosPolicyIn":
+        # 1. Validate exact_faults keys & endpoint-compatible fault codes
+        normalized_exact: dict[str, str] = {}
+        for raw_key, raw_code in self.exact_faults.items():
+            if ":" not in raw_key:
+                raise ValueError(
+                    f"Invalid exact_faults key {raw_key!r}: expected '<endpoint>:<call_seq|*>'."
+                )
+            endpoint, seq = raw_key.split(":", 1)
+            if endpoint not in ENDPOINT_FAULTS:
+                raise ValueError(
+                    f"Unknown endpoint {endpoint!r} in exact_faults; "
+                    f"allowed: {sorted(ENDPOINT_FAULTS)}."
+                )
+            if seq != "*" and not seq.isdigit():
+                raise ValueError(
+                    f"Invalid call_seq {seq!r} in exact_faults key {raw_key!r}: "
+                    "must be '*' or a non-negative integer."
+                )
+            code = raw_code.strip().upper()
+            if code not in ENDPOINT_FAULTS[endpoint]:
+                raise ValueError(
+                    f"Fault {code!r} is not valid for endpoint {endpoint!r}; "
+                    f"allowed: {list(ENDPOINT_FAULTS[endpoint])}."
+                )
+            normalized_exact[f"{endpoint}:{seq}"] = code
+        self.exact_faults = normalized_exact
+
+        # 2. Validate fault_rates codes, bounds, and per-endpoint probability sum <= 1.0
+        normalized_rates: dict[str, float] = {}
+        for raw_code, rate in self.fault_rates.items():
+            code = raw_code.strip().upper()
+            if code not in ALL_CHAOS_FAULTS:
+                raise ValueError(
+                    f"Unknown or non-chaos fault code {code!r}; "
+                    f"allowed: {sorted(ALL_CHAOS_FAULTS)} (F05 is injected via /admin/mutate)."
+                )
+            if not math.isfinite(rate) or rate < 0.0 or rate > 1.0:
+                raise ValueError(
+                    f"Invalid rate {rate!r} for fault {code!r}: must be within [0.0, 1.0]."
+                )
+            normalized_rates[code] = float(rate)
+
+        for endpoint, codes in ENDPOINT_FAULTS.items():
+            total = sum(normalized_rates.get(c, 0.0) for c in codes)
+            if total > 1.0 + 1e-9:
+                raise ValueError(
+                    f"Cumulative fault_rates for endpoint {endpoint!r} ({list(codes)}) "
+                    f"equals {total:.4f}, which exceeds 1.0."
+                )
+        self.fault_rates = normalized_rates
+        return self
 
 
 class ChaosPolicyOut(ChaosPolicyIn):

@@ -155,7 +155,8 @@ class PostgresSupplierStore:
             self._pool = None
 
     def list_items(self, run_id: str, q: str | None = None) -> list[ProductOut]:
-        with self._pool.connection() as conn:
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION READ ONLY")
             if q:
                 pattern = f"%{q}%"
                 rows = conn.execute(
@@ -404,7 +405,8 @@ class PostgresSupplierStore:
             return OrderOut(**row)
 
     def lookup_order_by_ref(self, run_id: str, client_ref: str) -> OrderLookupOut:
-        with self._pool.connection() as conn:
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION READ ONLY")
             rows = conn.execute(
                 """
                 SELECT order_id, run_id, client_ref, preview_token, sku, qty,
@@ -466,6 +468,26 @@ class PostgresSupplierStore:
     ) -> SnapshotOut:
         items = products if products is not None else list(DEFAULT_DEMO_PRODUCTS)
         with self._pool.connection() as conn, conn.transaction():
+            # Acquire row locks in canonical order (previews -> products -> wallets)
+            # to eliminate ForeignKeyViolation races with concurrent create_preview.
+            conn.execute(
+                """
+                SELECT preview_token FROM supplier.previews
+                WHERE run_id = %s ORDER BY preview_token FOR UPDATE
+                """,
+                (run_id,),
+            )
+            conn.execute(
+                """
+                SELECT sku FROM supplier.products
+                WHERE run_id = %s ORDER BY sku FOR UPDATE
+                """,
+                (run_id,),
+            )
+            conn.execute(
+                "SELECT run_id FROM supplier.wallets WHERE run_id = %s FOR UPDATE",
+                (run_id,),
+            )
             conn.execute("DELETE FROM supplier.orders WHERE run_id = %s", (run_id,))
             conn.execute("DELETE FROM supplier.previews WHERE run_id = %s", (run_id,))
             conn.execute("DELETE FROM supplier.products WHERE run_id = %s", (run_id,))
@@ -497,7 +519,10 @@ class PostgresSupplierStore:
         return self.get_snapshot(run_id)
 
     def get_snapshot(self, run_id: str) -> SnapshotOut:
-        with self._pool.connection() as conn:
+        # Use REPEATABLE READ READ ONLY so all 4 SELECTs share a single MVCC snapshot
+        # (prevents Read Skew / torn balance+order snapshots) and commits cleanly to IDLE.
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             wallet_row = conn.execute(
                 "SELECT run_id, balance, updated_at FROM supplier.wallets WHERE run_id = %s",
                 (run_id,),

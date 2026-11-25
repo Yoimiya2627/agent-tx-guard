@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "agent-tx-guard"
 version = "0.1.0"
@@ -12,7 +16,7 @@ dependencies = [
     "psycopg[binary,pool]>=3.2.0",
     "redis>=5.2.0",
     "httpx>=0.27.0",
-    "streamlit>=1.40.0",
+    "streamlit>=1.50.0",
 ]
 
 [project.optional-dependencies]
@@ -21,6 +25,13 @@ dev = [
     "pytest-asyncio>=0.24.0",
 ]
 
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mock_supplier*", "guard*", "agent*", "api*", "ui*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "pg_integration: tests requiring a live PostgreSQL 16 instance initialized with init_roles_schemas.sql",
+]
