@@ -93,7 +93,7 @@ class SupplierStore(Protocol):
     def create_preview(
         self, run_id: str, sku: str, qty: int, ttl_seconds: int
     ) -> PreviewOut: ...
-    def release_preview(self, preview_token: str) -> ReleaseOut: ...
+    def release_preview(self, preview_token: str, *, run_id: str | None = None) -> ReleaseOut: ...
     def create_order(
         self,
         run_id: str,
@@ -232,7 +232,7 @@ class PostgresSupplierStore:
                 expires_at=expires_at,
             )
 
-    def release_preview(self, preview_token: str) -> ReleaseOut:
+    def release_preview(self, preview_token: str, *, run_id: str | None = None) -> ReleaseOut:
         with self._pool.connection() as conn, conn.transaction():
             prv = conn.execute(
                 """
@@ -243,7 +243,7 @@ class PostgresSupplierStore:
                 """,
                 (preview_token,),
             ).fetchone()
-            if prv is None:
+            if prv is None or (run_id is not None and prv["run_id"] != run_id):
                 raise NotFoundError(f"Preview token {preview_token!r} not found")
 
             prod = conn.execute(
@@ -767,7 +767,7 @@ class SqliteSupplierStore:
             expires_at=expires_at,
         )
 
-    def release_preview(self, preview_token: str) -> ReleaseOut:
+    def release_preview(self, preview_token: str, *, run_id: str | None = None) -> ReleaseOut:
         assert self._conn is not None
         now = _utc_now()
         with self._lock:
@@ -777,7 +777,7 @@ class SqliteSupplierStore:
                     "SELECT preview_token, run_id, sku, qty, status FROM previews WHERE preview_token = ?",
                     (preview_token,),
                 ).fetchone()
-                if prv is None:
+                if prv is None or (run_id is not None and prv["run_id"] != run_id):
                     raise NotFoundError(f"Preview token {preview_token!r} not found")
                 prod = self._conn.execute(
                     "SELECT stock FROM products WHERE run_id = ? AND sku = ?",

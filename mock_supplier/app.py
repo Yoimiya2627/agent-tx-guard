@@ -217,9 +217,12 @@ def create_app(settings: SupplierSettings | None = None) -> FastAPI:
         return store.lookup_order_by_ref(run_id=run_id, client_ref=client_ref)
 
     @app.post("/preview/{token}/release", response_model=ReleaseOut)
-    def release_preview(token: str) -> ReleaseOut:
+    def release_preview(
+        token: str,
+        run_id: str | None = Query(default=None),
+    ) -> ReleaseOut:
         try:
-            return store.release_preview(preview_token=token)
+            return store.release_preview(preview_token=token, run_id=run_id)
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:

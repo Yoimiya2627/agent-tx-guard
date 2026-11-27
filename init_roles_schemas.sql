@@ -145,11 +145,17 @@ CREATE INDEX IF NOT EXISTS idx_tx_ledger_session
 
 CREATE TABLE IF NOT EXISTS guard.approval_tickets (
     ticket_id          VARCHAR(64)    PRIMARY KEY,
-    session_id         VARCHAR(64)    NOT NULL,
+    session_id         VARCHAR(64)    NOT NULL DEFAULT 'default',
     idempotency_key    VARCHAR(64)    NOT NULL,
     preview_token      VARCHAR(64),
+    sku                VARCHAR(32)    NOT NULL DEFAULT '',
+    qty                INT            NOT NULL DEFAULT 1 CHECK (qty > 0),
     approved_max_price NUMERIC(10, 2) NOT NULL CHECK (approved_max_price >= 0),
-    status             VARCHAR(16)    NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+    snapshot_stock     INT            CHECK (snapshot_stock IS NULL OR snapshot_stock >= 0),
+    order_id           BIGINT,
+    status             VARCHAR(16)    NOT NULL CHECK (
+        status IN ('PENDING', 'APPROVED', 'REJECTED', 'ABORTED_CAS', 'COMPLETED')
+    ),
     version            INT            NOT NULL DEFAULT 1,
     created_at         TIMESTAMPTZ    NOT NULL DEFAULT NOW(),
     updated_at         TIMESTAMPTZ    NOT NULL DEFAULT NOW()
