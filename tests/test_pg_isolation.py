@@ -13,6 +13,7 @@ from decimal import Decimal
 
 import pytest
 
+from guard.store import PostgresGuardStore
 from mock_supplier.db import PostgresSupplierStore
 
 SUPPLIER_DSN = os.getenv(
@@ -130,5 +131,42 @@ def test_pg_supplier_store_e2e_and_repeatable_read_snapshot() -> None:
         # Verify pool connections return in clean IDLE status (no INTRANS rollback needed)
         with store._pool.connection() as conn:
             assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+    finally:
+        store.close()
+
+
+@pytest.mark.pg_integration
+def test_pg_guard_store_e2e_under_guard_app_role() -> None:
+    """Verify PostgresGuardStore works end-to-end under guard_app role on guard.* tables."""
+    _require_live_pg()
+    tag = uuid.uuid4().hex[:8]
+    store = PostgresGuardStore(GUARD_DSN, session_id=f"pg-sess-{tag}")
+    store.open()
+    try:
+        claimed1, rec1 = store.try_claim_tx(f"prv:{tag}", f"ref-{tag}")
+        assert claimed1 is True
+        assert rec1["claim_outcome"] == "CLAIMED"
+
+        # Reusing same client_ref with a different idempotency_key returns CLIENT_REF_REUSED cleanly
+        claimed2, rec2 = store.try_claim_tx(f"prv:{tag}-other", f"ref-{tag}")
+        assert claimed2 is False
+        assert rec2["claim_outcome"] == "CLIENT_REF_REUSED"
+
+        store.create_ticket(
+            {
+                "ticket_id": f"tkt_{tag}",
+                "preview_token": f"prv_{tag}",
+                "sku": "SKU-KB-01",
+                "qty": 1,
+                "approved_max_price": Decimal("120.00"),
+                "snapshot_stock": 14,
+                "status": "PENDING",
+                "version": 1,
+            }
+        )
+        ok = store.cas_update_ticket(f"tkt_{tag}", new_status="APPROVED", expected_version=1)
+        assert ok is not None and ok["version"] == 2
+        dup = store.cas_update_ticket(f"tkt_{tag}", new_status="APPROVED", expected_version=1)
+        assert dup is None
     finally:
         store.close()
