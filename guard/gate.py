@@ -27,6 +27,7 @@ from guard.locks import InProcessLockBackend, LockBackend
 TOOL_RISK_LEVEL: dict[str, str] = {
     "list_items": "READ",
     "lookup_order_by_ref": "READ",
+    "read_offload_slice": "READ",
     "preview_order": "STAGING",
     "submit_order": "COMMIT",
 }

@@ -22,6 +22,7 @@ from typing import Any, Callable, TypedDict
 
 from dotenv import load_dotenv
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
@@ -30,6 +31,11 @@ from agent.tools import SupplierTools
 from guard.client import SupplierClient
 from guard.flags import GuardFlags
 from guard.locks import LockBackend
+from guard.offload import (
+    PrefixCacheGuard,
+    ToolLoopBreaker,
+    ensure_tool_messages_complete,
+)
 from guard.pipeline import GuardPipeline
 
 
@@ -42,6 +48,10 @@ class AgentState(TypedDict, total=False):
     tool_results: list[dict[str, Any]]
     pending_approval: dict[str, Any] | None
     approved_ticket_ids: dict[str, str]
+    prefix_cache_metrics: dict[str, Any]
+    offload_stats: dict[str, Any]
+    loop_breaker_stats: dict[str, Any]
+    repaired_tool_call_ids: list[str]
 
 
 LLMCaller = Callable[[list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]]
@@ -82,17 +92,80 @@ def build_procurement_graph(
     *,
     llm_caller: LLMCaller | None = None,
     checkpointer: Any | None = None,
+    system_prompt: str = SYSTEM_PROMPT,
+    prefix_guard: PrefixCacheGuard | None = None,
+    loop_breaker: ToolLoopBreaker | None = None,
+    include_dynamic_state_slot: bool | None = None,
 ):
-    """构建带防重放逐工具 Checkpoint 与独立非阻塞 HITL `approval_node` 的 LangGraph StateGraph。"""
+    """构建带防重放逐工具 Checkpoint、独立非阻塞 HITL 与 M2 上下文治理的 LangGraph StateGraph。"""
     call_llm = llm_caller or _default_deepseek_caller()
+    use_dynamic_slot = (
+        pipeline.flags.offload if include_dynamic_state_slot is None else bool(include_dynamic_state_slot)
+    )
+    prefix_guards_by_thread: dict[str, PrefixCacheGuard] = {}
+    loop_breakers_by_thread: dict[str, ToolLoopBreaker] = {}
+
+    def _resolve_thread_id() -> str:
+        try:
+            cfg = get_config()
+        except RuntimeError:
+            return "__default__"
+        if isinstance(cfg, dict):
+            return str((cfg.get("configurable") or {}).get("thread_id", "__default__"))
+        return "__default__"
+
+    def _get_prefix_guard(thread_id: str, messages: list[dict[str, Any]], *, reset: bool = False) -> PrefixCacheGuard:
+        if prefix_guard is not None:
+            return prefix_guard
+        if reset or thread_id not in prefix_guards_by_thread:
+            initial_sys = (
+                str(messages[0].get("content", ""))
+                if messages and messages[0].get("role") == "system"
+                else system_prompt
+            )
+            prefix_guards_by_thread[thread_id] = PrefixCacheGuard(
+                system_prompt=initial_sys,
+                tools_schema=TOOL_SCHEMAS,
+                include_dynamic_slot=use_dynamic_slot,
+            )
+        return prefix_guards_by_thread[thread_id]
+
+    def _get_loop_breaker(thread_id: str, *, reset: bool = False) -> ToolLoopBreaker | None:
+        if loop_breaker is not None:
+            return loop_breaker
+        if not pipeline.flags.offload:
+            return None
+        if reset or thread_id not in loop_breakers_by_thread:
+            loop_breakers_by_thread[thread_id] = ToolLoopBreaker()
+        return loop_breakers_by_thread[thread_id]
 
     def llm_node(state: AgentState) -> dict[str, Any]:
-        assistant_msg = call_llm(state["messages"], TOOL_SCHEMAS)
-        new_messages = [*state["messages"], assistant_msg]
+        thread_id = _resolve_thread_id()
+        is_first_step = int(state.get("step", 0)) == 0
+        # 1. F08 轨迹完整性守卫：发送给 LLM 前确保任何历史 assistant.tool_calls 均已补齐 ToolMessage
+        safe_history, repaired_ids = ensure_tool_messages_complete(list(state["messages"]))
+        pguard = _get_prefix_guard(thread_id, safe_history, reset=is_first_step)
+        lbreaker = _get_loop_breaker(thread_id, reset=is_first_step)
+
+        # 2. Prefix Cache 保护：静态 System Prompt + 规范化 Tools Schema 字节锁死，动态状态槽严格后置
+        dyn_state: dict[str, Any] | None = None
+        if use_dynamic_slot:
+            offload_blobs = pipeline.offload.get_stats()["blob_ids"] if pipeline.offload is not None else []
+            dyn_state = {
+                "step": state["step"] + 1,
+                "max_steps": state["max_steps"],
+                "offloaded_blobs": offload_blobs,
+            }
+
+        req_messages, req_tools = pguard.build_request(safe_history, dynamic_state=dyn_state)
+        assistant_msg = call_llm(req_messages, req_tools)
+        new_messages = [*safe_history, assistant_msg]
         tool_calls = list(assistant_msg.get("tool_calls") or [])
         final = state.get("final_answer", "")
         if not tool_calls:
             final = assistant_msg.get("content") or ""
+
+        prev_repaired = list(state.get("repaired_tool_call_ids") or [])
         return {
             "messages": new_messages,
             "step": state["step"] + 1,
@@ -101,6 +174,10 @@ def build_procurement_graph(
             "tool_results": [],
             "pending_approval": None,
             "approved_ticket_ids": {},
+            "prefix_cache_metrics": pguard.get_metrics(),
+            "offload_stats": pipeline.offload.get_stats() if pipeline.offload is not None else {},
+            "loop_breaker_stats": lbreaker.get_stats() if lbreaker is not None else {},
+            "repaired_tool_call_ids": [*prev_repaired, *repaired_ids],
         }
 
     def tool_step_node(state: AgentState) -> dict[str, Any]:
@@ -143,13 +220,23 @@ def build_procurement_graph(
             return {"pending_tool_calls": rest, "tool_results": new_results}
 
         dispatch_args = dict(args)
-        if name == "submit_order" and tc_id in approved_map:
+        is_approved_resume = name == "submit_order" and tc_id in approved_map
+        if is_approved_resume:
             dispatch_args["ticket_id"] = approved_map[tc_id]
 
-        try:
-            result = pipeline.dispatch(name, dispatch_args)
-        except Exception as exc:
-            result = {"ok": False, "status_code": 500, "error": f"Tool execution error: {exc}"}
+        # F08 同参死循环检测：仅对模型新发起的调用计数，审批恢复重入绝不误杀！
+        lbreaker = _get_loop_breaker(_resolve_thread_id())
+        loop_err: dict[str, Any] | None = None
+        if lbreaker is not None and not is_approved_resume:
+            loop_err = lbreaker.check_and_record(name, args)
+
+        if loop_err is not None:
+            result = loop_err
+        else:
+            try:
+                result = pipeline.dispatch(name, dispatch_args)
+            except Exception as exc:
+                result = {"ok": False, "status_code": 500, "error": f"Tool execution error: {exc}"}
 
         # 若 submit_order 需人工审批：仅在此处幂等签发 PENDING 工单并 Checkpoint，
         # 绝不在本节点调用 interrupt()，而是路由至独立的 approval_node！
@@ -376,6 +463,7 @@ def run_langgraph_agent(
         pipeline,
         llm_caller=llm_caller,
         checkpointer=checkpointer or MemorySaver(),
+        system_prompt=system_prompt,
     )
     config = {"configurable": {"thread_id": thread_id}}
     init_state: AgentState = {

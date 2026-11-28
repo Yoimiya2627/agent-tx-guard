@@ -49,6 +49,7 @@ class GuardStore(Protocol):
     # tx_ledger
     def get_tx(self, idem_key: str) -> dict[str, Any] | None: ...
     def get_tx_by_client_ref(self, client_ref: str) -> dict[str, Any] | None: ...
+    def list_txs(self, *, session_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]: ...
     def try_claim_tx(
         self,
         idem_key: str,
@@ -80,12 +81,21 @@ class GuardStore(Protocol):
     # preview_grants
     def save_grant(self, grant: dict[str, Any]) -> None: ...
     def get_grant(self, preview_token: str) -> dict[str, Any] | None: ...
+    def list_grants(self, *, session_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]: ...
     def update_grant_status(self, preview_token: str, status: str) -> None: ...
 
     # approval_tickets
     def create_ticket(self, ticket: dict[str, Any]) -> None: ...
     def get_ticket(self, ticket_id: str) -> dict[str, Any] | None: ...
     def get_ticket_by_token(self, preview_token: str) -> dict[str, Any] | None: ...
+    def list_tickets(
+        self,
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]: ...
     def cas_update_ticket(
         self,
         ticket_id: str,
@@ -95,6 +105,21 @@ class GuardStore(Protocol):
         require_pending: bool = True,
         order_id: int | None = None,
     ) -> dict[str, Any] | None: ...
+
+    # offload_blobs
+    def save_offload_blob(self, blob: dict[str, Any]) -> None: ...
+    def get_offload_blob(
+        self,
+        blob_id: str,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any] | None: ...
+    def list_offload_blobs(
+        self,
+        *,
+        session_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]: ...
 
 
 class SqliteGuardStore:
@@ -179,6 +204,18 @@ class SqliteGuardStore:
 
                 CREATE INDEX IF NOT EXISTS idx_approval_tickets_session_status
                     ON approval_tickets (session_id, status);
+
+                CREATE TABLE IF NOT EXISTS offload_blobs (
+                    blob_id     TEXT PRIMARY KEY,
+                    session_id  TEXT NOT NULL DEFAULT 'default',
+                    tool_name   TEXT NOT NULL,
+                    raw_payload TEXT NOT NULL,
+                    token_count INTEGER NOT NULL CHECK (token_count >= 0),
+                    created_at  TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_offload_blobs_session
+                    ON offload_blobs (session_id);
                 """
             )
 
@@ -225,6 +262,32 @@ class SqliteGuardStore:
                 (client_ref,),
             ).fetchone()
         return self._row_to_tx(row) if row else None
+
+    def list_txs(self, *, session_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        with self._lock:
+            if session_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT idempotency_key, session_id, client_ref, state, version, response_snapshot, updated_at
+                    FROM tx_ledger
+                    WHERE session_id = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (session_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT idempotency_key, session_id, client_ref, state, version, response_snapshot, updated_at
+                    FROM tx_ledger
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [self._row_to_tx(r) for r in rows]
 
     def try_claim_tx(
         self,
@@ -566,6 +629,44 @@ class SqliteGuardStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def list_grants(self, *, session_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        with self._lock:
+            if session_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT preview_token, session_id, sku, qty, snapshot_price, snapshot_stock, status, expires_at
+                    FROM preview_grants
+                    WHERE session_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (session_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT preview_token, session_id, sku, qty, snapshot_price, snapshot_stock, status, expires_at
+                    FROM preview_grants
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [
+            {
+                "preview_token": row["preview_token"],
+                "session_id": row["session_id"],
+                "sku": row["sku"],
+                "qty": row["qty"],
+                "snapshot_price": Decimal(row["snapshot_price"]),
+                "snapshot_stock": row["snapshot_stock"],
+                "status": row["status"],
+                "expires_at": _parse_utc(row["expires_at"]),
+            }
+            for row in rows
+        ]
+
     # =========================================================================
     # 3. approval_tickets（真 SQL 乐观锁持久化，ticket_id 与 order_id 物理/逻辑解耦）
     # =========================================================================
@@ -701,6 +802,160 @@ class SqliteGuardStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def list_tickets(
+        self,
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
+                       approved_max_price, snapshot_stock, order_id, status, version
+                FROM approval_tickets
+                {where_sql}
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_ticket(r) for r in rows]
+
+    # =========================================================================
+    # 4. offload_blobs（M2 大返回体上下文卸载落盘，对齐 guard.offload_blobs）
+    # =========================================================================
+
+    def save_offload_blob(self, blob: dict[str, Any]) -> None:
+        now = _utc_now_iso()
+        session_id = blob.get("session_id") or self.session_id
+        raw_payload = blob["raw_payload"]
+        raw_json = (
+            raw_payload
+            if isinstance(raw_payload, str)
+            else json.dumps(raw_payload, ensure_ascii=False, default=str)
+        )
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO offload_blobs
+                        (blob_id, session_id, tool_name, raw_payload, token_count, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(blob_id) DO NOTHING
+                    """,
+                    (
+                        blob["blob_id"],
+                        session_id,
+                        blob["tool_name"],
+                        raw_json,
+                        int(blob["token_count"]),
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_offload_blob(
+        self,
+        blob_id: str,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            if session_id is not None:
+                row = self._conn.execute(
+                    """
+                    SELECT blob_id, session_id, tool_name, raw_payload, token_count, created_at
+                    FROM offload_blobs
+                    WHERE blob_id = ? AND session_id = ?
+                    """,
+                    (blob_id, session_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT blob_id, session_id, tool_name, raw_payload, token_count, created_at
+                    FROM offload_blobs
+                    WHERE blob_id = ?
+                    """,
+                    (blob_id,),
+                ).fetchone()
+        if row is None:
+            return None
+        raw_text = row["raw_payload"]
+        return {
+            "blob_id": row["blob_id"],
+            "session_id": row["session_id"],
+            "tool_name": row["tool_name"],
+            "raw_payload": json.loads(raw_text),
+            "token_count": int(row["token_count"]),
+            "payload_bytes": len(raw_text.encode("utf-8")),
+            "created_at": _parse_utc(row["created_at"]),
+        }
+
+    def list_offload_blobs(
+        self,
+        *,
+        session_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        with self._lock:
+            if session_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT blob_id, session_id, tool_name, token_count,
+                           LENGTH(CAST(raw_payload AS BLOB)) AS payload_bytes, created_at
+                    FROM offload_blobs
+                    WHERE session_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (session_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT blob_id, session_id, tool_name, token_count,
+                           LENGTH(CAST(raw_payload AS BLOB)) AS payload_bytes, created_at
+                    FROM offload_blobs
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [
+            {
+                "blob_id": row["blob_id"],
+                "session_id": row["session_id"],
+                "tool_name": row["tool_name"],
+                "token_count": int(row["token_count"]),
+                "payload_bytes": int(row["payload_bytes"]),
+                "created_at": _parse_utc(row["created_at"]),
+            }
+            for row in rows
+        ]
+
 
 class PostgresGuardStore:
     """PostgreSQL 16 主存储后端（以 `guard_app` 角色仅读写 `guard.*` Schema，物理隔离 `supplier.*`）。"""
@@ -783,6 +1038,33 @@ class PostgresGuardStore:
                 (client_ref,),
             ).fetchone()
         return self._row_to_tx(row) if row else None
+
+    def list_txs(self, *, session_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        pool = self._ensure_pool()
+        safe_limit = max(1, min(int(limit), 500))
+        with pool.connection() as conn, conn.transaction():
+            if session_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT idempotency_key, session_id, client_ref, state, version, response_snapshot, updated_at
+                    FROM guard.tx_ledger
+                    WHERE session_id = %s
+                    ORDER BY updated_at DESC
+                    LIMIT %s
+                    """,
+                    (session_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT idempotency_key, session_id, client_ref, state, version, response_snapshot, updated_at
+                    FROM guard.tx_ledger
+                    ORDER BY updated_at DESC
+                    LIMIT %s
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [self._row_to_tx(r) for r in rows]
 
     def try_claim_tx(
         self,
@@ -1069,6 +1351,45 @@ class PostgresGuardStore:
                 (status, preview_token),
             )
 
+    def list_grants(self, *, session_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        pool = self._ensure_pool()
+        safe_limit = max(1, min(int(limit), 500))
+        with pool.connection() as conn, conn.transaction():
+            if session_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT preview_token, session_id, sku, qty, snapshot_price, snapshot_stock, status, expires_at
+                    FROM guard.preview_grants
+                    WHERE session_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (session_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT preview_token, session_id, sku, qty, snapshot_price, snapshot_stock, status, expires_at
+                    FROM guard.preview_grants
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [
+            {
+                "preview_token": row["preview_token"],
+                "session_id": row["session_id"],
+                "sku": row["sku"],
+                "qty": int(row["qty"]),
+                "snapshot_price": Decimal(str(row["snapshot_price"])),
+                "snapshot_stock": int(row["snapshot_stock"]),
+                "status": row["status"],
+                "expires_at": _parse_utc(row["expires_at"]),
+            }
+            for row in rows
+        ]
+
     @staticmethod
     def _row_to_ticket(row: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -1179,6 +1500,157 @@ class PostgresGuardStore:
                     (new_status, ticket_id, expected_version),
                 ).fetchone()
         return self._row_to_ticket(row) if row else None
+
+    def list_tickets(
+        self,
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        pool = self._ensure_pool()
+        safe_limit = max(1, min(int(limit), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id is not None:
+            clauses.append("session_id = %s")
+            params.append(session_id)
+        if run_id is not None:
+            clauses.append("run_id = %s")
+            params.append(run_id)
+        if status is not None:
+            clauses.append("status = %s")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        with pool.connection() as conn, conn.transaction():
+            rows = conn.execute(
+                f"""
+                SELECT ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
+                       approved_max_price, snapshot_stock, order_id, status, version
+                FROM guard.approval_tickets
+                {where_sql}
+                ORDER BY updated_at DESC
+                LIMIT %s
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_ticket(r) for r in rows]
+
+    def save_offload_blob(self, blob: dict[str, Any]) -> None:
+        pool = self._ensure_pool()
+        session_id = blob.get("session_id") or self.session_id
+        raw_payload = blob["raw_payload"]
+        raw_json = (
+            raw_payload
+            if isinstance(raw_payload, str)
+            else json.dumps(raw_payload, ensure_ascii=False, default=str)
+        )
+        with pool.connection() as conn, conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO guard.offload_blobs
+                    (blob_id, session_id, tool_name, raw_payload, token_count)
+                VALUES (%s, %s, %s, %s::jsonb, %s)
+                ON CONFLICT (blob_id) DO NOTHING
+                """,
+                (
+                    blob["blob_id"],
+                    session_id,
+                    blob["tool_name"],
+                    raw_json,
+                    int(blob["token_count"]),
+                ),
+            )
+
+    def get_offload_blob(
+        self,
+        blob_id: str,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        pool = self._ensure_pool()
+        with pool.connection() as conn, conn.transaction():
+            if session_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT blob_id, session_id, tool_name, raw_payload, token_count, created_at
+                    FROM guard.offload_blobs
+                    WHERE blob_id = %s AND session_id = %s
+                    """,
+                    (blob_id, session_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT blob_id, session_id, tool_name, raw_payload, token_count, created_at
+                    FROM guard.offload_blobs
+                    WHERE blob_id = %s
+                    """,
+                    (blob_id,),
+                ).fetchone()
+        if row is None:
+            return None
+        payload = row["raw_payload"]
+        if isinstance(payload, str):
+            raw_text = payload
+            payload = json.loads(payload)
+        else:
+            raw_text = json.dumps(payload, ensure_ascii=False, default=str)
+        return {
+            "blob_id": row["blob_id"],
+            "session_id": row["session_id"],
+            "tool_name": row["tool_name"],
+            "raw_payload": payload,
+            "token_count": int(row["token_count"]),
+            "payload_bytes": len(raw_text.encode("utf-8")),
+            "created_at": _parse_utc(row["created_at"]),
+        }
+
+    def list_offload_blobs(
+        self,
+        *,
+        session_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        pool = self._ensure_pool()
+        safe_limit = max(1, min(int(limit), 500))
+        with pool.connection() as conn, conn.transaction():
+            if session_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT blob_id, session_id, tool_name, token_count,
+                           octet_length(raw_payload::text) AS payload_bytes, created_at
+                    FROM guard.offload_blobs
+                    WHERE session_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (session_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT blob_id, session_id, tool_name, token_count,
+                           octet_length(raw_payload::text) AS payload_bytes, created_at
+                    FROM guard.offload_blobs
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [
+            {
+                "blob_id": row["blob_id"],
+                "session_id": row["session_id"],
+                "tool_name": row["tool_name"],
+                "token_count": int(row["token_count"]),
+                "payload_bytes": int(row["payload_bytes"]),
+                "created_at": _parse_utc(row["created_at"]),
+            }
+            for row in rows
+        ]
 
 
 def build_guard_store(database_url: str, *, session_id: str = "default") -> GuardStore:

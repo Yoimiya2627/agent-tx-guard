@@ -18,10 +18,11 @@ from guard.flags import GuardFlags
 from guard.gate import PreviewGateGuard
 from guard.idempotent import IdempotentOrderGuard
 from guard.locks import LockBackend
+from guard.offload import ContextOffloadGuard
 
 
 class GuardPipeline:
-    """按 GuardFlags 自动串联三层交易护栏，并提供统一工具分发与 HITL 工单入口。"""
+    """按 GuardFlags 自动串联四层护栏（Gate/CAS/Idemp/Offload），并提供统一工具分发与 HITL 工单入口。"""
 
     def __init__(
         self,
@@ -33,11 +34,25 @@ class GuardPipeline:
         max_order_amount: Decimal | None = None,
         require_explicit_approval: bool = False,
         in_flight_timeout_seconds: float = 60.0,
+        offload_token_threshold: int = 800,
+        offload_max_slice_chars: int = 2000,
+        session_id: str | None = None,
     ) -> None:
         self.tools = tools
         self.flags = flags or GuardFlags.all_on()
         self.store = store
         self.lock_backend = lock_backend
+        self.session_id = session_id or getattr(store, "session_id", "default")
+
+        # 0. M2 上下文大返回体卸载护栏（GUARD_OFFLOAD=1 时生效）
+        self.offload: ContextOffloadGuard | None = None
+        if self.flags.offload:
+            self.offload = ContextOffloadGuard(
+                store=store,
+                token_threshold=offload_token_threshold,
+                max_slice_chars=offload_max_slice_chars,
+                session_id=self.session_id,
+            )
 
         # 1. 从链尾向链头逆序组装：tools <- idemp <- cas <- gate
         submit_entry: Callable[..., dict[str, Any]] = tools.submit_order
@@ -139,10 +154,26 @@ class GuardPipeline:
         return self.cas.get_ticket(ticket_id)
 
     def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """统一工具分发：READ 直放、STAGING 走门禁/CAS登记、COMMIT 走完整责任链。"""
+        """统一工具分发：READ 直放/按需卸载、STAGING 走门禁/CAS登记、COMMIT 走完整责任链。"""
+        if name == "read_offload_slice":
+            if self.offload is None:
+                return {
+                    "ok": False,
+                    "status_code": 400,
+                    "error": "GUARD_OFFLOAD is disabled; offload slice store is not active.",
+                }
+            return self.offload.read_slice(
+                blob_id=str(args.get("blob_id", "")),
+                offset=int(args.get("offset", 0)),
+                limit=int(args.get("limit", 1200)),
+                query=args.get("query"),
+            )
+
         if name == "list_items":
-            return self.tools.list_items(**args)
-        if name == "preview_order":
+            res = self.tools.list_items(**args)
+        elif name == "lookup_order_by_ref":
+            res = self.tools.lookup_order_by_ref(**args)
+        elif name == "preview_order":
             if self.gate is not None:
                 res = self.gate.preview_order(**args)
                 if res.get("ok") and self.cas is not None:
@@ -152,15 +183,20 @@ class GuardPipeline:
                         Decimal(str(data["quoted_price"])),
                         int(data["stock"]),
                     )
-                return res
-            if self.cas is not None:
-                return self.cas.preview_order(**args)
-            return self.tools.preview_order(**args)
-        if name == "submit_order":
+            elif self.cas is not None:
+                res = self.cas.preview_order(**args)
+            else:
+                res = self.tools.preview_order(**args)
+        elif name == "submit_order":
             call_args = dict(args)
             # 兼容 approval_id 与 ticket_id 参数，且仅在启用 CAS 时透传（绝不泄给下游假商店）
             ticket_id = call_args.pop("ticket_id", None) or call_args.pop("approval_id", None)
             if ticket_id is not None and self.cas is not None:
                 call_args["ticket_id"] = ticket_id
-            return self._submit_entry(**call_args)
-        return {"ok": False, "error": f"Unknown tool: {name}"}
+            res = self._submit_entry(**call_args)
+        else:
+            return {"ok": False, "error": f"Unknown tool: {name}"}
+
+        if self.offload is not None:
+            return self.offload.maybe_offload(name, res)
+        return res
