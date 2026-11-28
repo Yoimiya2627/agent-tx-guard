@@ -513,10 +513,33 @@ def test_init_roles_schemas_sql_contract() -> None:
 
 
 def test_ledger_board_strictly_pure_httpx_readonly() -> None:
-    """Ensure ui/ledger_board.py never imports DB drivers or async Agent loops."""
+    """Ensure ui/ledger_board.py uses pure httpx with zero DB/internal imports and read-only supplier access."""
+    import ast
+
     src = (REPO_ROOT / "ui" / "ledger_board.py").read_text(encoding="utf-8")
-    assert "import httpx" in src
+    tree = ast.parse(src, filename="ui/ledger_board.py")
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+
+    assert "httpx" in imported
     assert "httpx.get(" in src
     assert "quote(" in src
-    for forbidden in ("psycopg", "sqlite3", "asyncio", "langgraph", "mock_supplier", "httpx.post"):
-        assert forbidden not in src
+    forbidden_imports = {
+        "psycopg",
+        "sqlite3",
+        "asyncio",
+        "langgraph",
+        "mock_supplier",
+        "guard",
+        "agent",
+        "api",
+    }
+    assert not (imported & forbidden_imports), f"Forbidden UI imports: {imported & forbidden_imports}"
+    # Supplier (port 8001) must remain strictly read-only GET /sandbox/.../snapshot; never call supplier write APIs
+    for forbidden_supplier_endpoint in ("/admin/", "/orders", "/preview"):
+        assert forbidden_supplier_endpoint not in src

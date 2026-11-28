@@ -4,7 +4,7 @@
 
 > Positioned strictly as a production-informed middleware layer between an Agent framework (LangGraph) and external business APIs — enforcing pre-commit gating, idempotency with 504 three-state reconciliation, optimistic-locked HITL approval with live CAS re-verification, and context offloading.
 
-## Current Milestone: M1 Complete (Core Transaction Middleware + LangGraph HITL)
+## Current Milestone: M2 Complete (Core Transaction Middleware + Context Governance + 15s Demo Board)
 
 ### 1. Physical Dual-Schema / Three-Role Isolation (`init_roles_schemas.sql` + `docker-compose.yml`)
 - `supplier_app`: read/write only on `supplier.*` (`products`, `wallets`, `previews`, `orders`).
@@ -32,12 +32,14 @@ Strictly unidirectional (`guard` never imports `agent` or `mock_supplier`):
 - `guard/approval.py`: decoupled `ticket_id` (`approval_id`) vs downstream `order_id`, SQL `version` optimistic locking against double-click approval, human rejection Saga stock release, fail-closed live price + stock/sold-out CAS re-verification, `release_preview` result verification, and `ABORTED_CAS` persistence into `tx_ledger`.
 - `guard/store.py`: unified `GuardStore` protocol with `PostgresGuardStore` (`guard.*`) + zero-Docker `SqliteGuardStore` WAL fallback, 100% schema-aligned with `init_roles_schemas.sql`.
 - `guard/locks.py`: `RedisDistributedLockBackend` (`SET NX PX` + atomic Lua compare-and-delete) + `InProcessLockBackend` fallback.
-- `guard/pipeline.py`: `GuardPipeline` assembling `gate -> cas -> idemp -> tools` with unified tool dispatch and HITL ticket APIs.
+- `guard/offload.py`: M2 context governance middleware — `ContextOffloadGuard` (>800 tokens auto-offload to `guard.offload_blobs` with compact structured summary & session-isolated `read_offload_slice`), `PrefixCacheGuard` (byte-locked static System Prompt & canonicalized Tools Schema with postfixed `[DYNAMIC_STATE_SLOT]` + LCP hit-ratio telemetry), `ensure_tool_messages_complete` (F08 parallel partial-failure repair), and `ToolLoopBreaker` (F08 same-arg dead-loop breaker).
+- `guard/pipeline.py`: `GuardPipeline` assembling `offload <-> gate -> cas -> idemp -> tools` with unified tool dispatch (`list_items`, `preview_order`, `submit_order`, `lookup_order_by_ref`, `read_offload_slice`) and HITL ticket APIs.
 
-### 4. LangGraph Orchestration, Gateway API & Read-Only Ledger UI (`agent/`, `api/`, `ui/`)
-- `agent/graph_agent.py`: `LangGraph StateGraph` with Checkpointer, `GuardFlags.from_env()`, guaranteed `ToolMessage` completion on tool errors, and non-blocking HITL `interrupt` / `Command(resume=...)`.
-- `api/app.py`: FastAPI guard & approval gateway (port 8000) exposing `/approvals`, `/approvals/{ticket_id}/decide`, `/tx/{idempotency_key}`, and read-only `/sandbox/{run_id}/snapshot` proxy.
-- `ui/ledger_board.py`: pure `httpx` read-only Streamlit dashboard visualizing shelf inventory, wallet balance, orders (newest first), preview statuses, and duplicate `client_ref` alerts.
+### 4. LangGraph Orchestration, Gateway API & 15-Second Demo Board (`agent/`, `api/`, `ui/`)
+- `agent/graph_agent.py`: `LangGraph StateGraph` with Checkpointer, `GuardFlags.from_env()`, thread-scoped `PrefixCacheGuard` & `ToolLoopBreaker`, guaranteed `ToolMessage` completion on parallel tool errors, and non-blocking HITL `interrupt` / `Command(resume=...)`.
+- `api/app.py`: FastAPI guard & approval gateway (port 8000) exposing `/approvals`, `/approvals/{ticket_id}/decide`, `/tx/{idempotency_key}`, `/audit/overview`, `/offload/blobs`, `/offload/blobs/{blob_id}`, read-only `/sandbox/{run_id}/snapshot` proxy, and `demo*`-isolated `/demo/*` 15-second walkthrough endpoints (disable via `GUARD_ENABLE_DEMO_API=0` in eval).
+- `ui/ledger_board.py`: pure `httpx` Streamlit dashboard (zero DB/internal imports) featuring 4 tabs — 15-second red/green walkthrough (F01/F02/F05/F07), live mock-supplier ledger, interactive HITL `@st.dialog` approval modal (with live F05 price-hike simulation & optimistic-lock 409 double-click test), and `guard.*` audit ledger + `offload_blobs` slice explorer.
+- `agent/demo_f07_offload.py`: zero-API-key CLI benchmark demonstrating F07 52KB offloading (>98% token reduction), Prefix Cache byte-lock hit ratio, and F08 dead-loop breaking.
 
 ## Quickstart
 
