@@ -40,6 +40,7 @@ class ApprovalTicket:
     snapshot_stock: int | None = None
     idempotency_key: str = ""
     session_id: str = "default"
+    run_id: str = "demo"
     order_id: int | None = None
 
     @property
@@ -104,6 +105,7 @@ class ApprovalCasGuard:
         approved_max_price: Decimal,
         snapshot_stock: int | None = None,
         idempotency_key: str | None = None,
+        run_id: str | None = None,
     ) -> ApprovalTicket:
         """发起一张待审批工单（初始状态 PENDING，version=1，ticket_id 与 order_id 完全解耦）。"""
         tid = f"tkt_{uuid.uuid4().hex[:12]}"
@@ -117,6 +119,7 @@ class ApprovalCasGuard:
                 resolved_stock = self._preview_quotes[preview_token][1]
 
         session_id = getattr(self._store, "session_id", "default")
+        resolved_run_id = run_id or getattr(self._tools, "run_id", "demo")
         idem_key = idempotency_key or f"prv:{preview_token}"
         ticket = ApprovalTicket(
             ticket_id=tid,
@@ -127,6 +130,7 @@ class ApprovalCasGuard:
             snapshot_stock=int(resolved_stock) if resolved_stock is not None else None,
             idempotency_key=idem_key,
             session_id=session_id,
+            run_id=resolved_run_id,
             order_id=None,
             status="PENDING",
             version=1,
@@ -154,11 +158,14 @@ class ApprovalCasGuard:
             tid = self._token_to_ticket.get(preview_token)
             return self._tickets.get(tid) if tid else None
 
-    def _compensate_on_rejection(self, preview_token: str) -> dict[str, Any]:
-        """人工审批拒绝时自动补偿释放预占库存，避免僵尸锁（支持跨进程共享 store 同步作废 grant）。"""
+    def _compensate_on_rejection(self, preview_token: str, *, run_id: str | None = None) -> dict[str, Any]:
+        """人工审批拒绝时自动补偿释放预占库存，按工单绑定的 run_id 精确释放（支持跨进程共享 store 同步作废 grant）。"""
         release_info: dict[str, Any] = {}
         if preview_token:
-            release_info = self._tools.release_preview(preview_token)
+            if run_id and run_id != getattr(self._tools, "run_id", None):
+                release_info = self._tools.release_preview(preview_token, run_id=run_id)
+            else:
+                release_info = self._tools.release_preview(preview_token)
             if self._gate is not None:
                 self._gate.set_grant_status(preview_token, "INVALIDATED")
             elif self._store is not None:
@@ -203,7 +210,10 @@ class ApprovalCasGuard:
                 "order_id": updated.get("order_id"),
             }
             if not approve:
-                data["compensation"] = self._compensate_on_rejection(updated["preview_token"])
+                data["compensation"] = self._compensate_on_rejection(
+                    updated["preview_token"],
+                    run_id=updated.get("run_id"),
+                )
             return {"ok": True, "status_code": 200, "data": data}
 
         # 内存版线程安全乐观锁校验
@@ -231,9 +241,13 @@ class ApprovalCasGuard:
                 "order_id": live_ticket.order_id,
             }
             preview_token_to_release = live_ticket.preview_token if not approve else ""
+            ticket_run_id = live_ticket.run_id if not approve else None
 
         if not approve and preview_token_to_release:
-            out_data["compensation"] = self._compensate_on_rejection(preview_token_to_release)
+            out_data["compensation"] = self._compensate_on_rejection(
+                preview_token_to_release,
+                run_id=ticket_run_id,
+            )
         return {"ok": True, "status_code": 200, "data": out_data}
 
     def _lookup_existing_tx_state(self, idem_key: str) -> str | None:
@@ -255,6 +269,18 @@ class ApprovalCasGuard:
             self._idemp.record_aborted_cas(idem_key, client_ref, abort_response)
         elif self._store is not None:
             self._store.record_aborted_cas(idem_key, client_ref, abort_response)
+
+    def _record_unknown_needs_review(
+        self,
+        idem_key: str,
+        client_ref: str,
+        unknown_response: dict[str, Any],
+    ) -> None:
+        """同步将 UNKNOWN_NEEDS_REVIEW 持久化/写入内存账本，防止后续绕过或误重试。"""
+        if self._idemp is not None:
+            self._idemp.record_unknown_needs_review(idem_key, client_ref, unknown_response)
+        elif self._store is not None:
+            self._store.record_unknown_needs_review(idem_key, client_ref, unknown_response)
 
     def _resolve_reference(
         self,
@@ -462,9 +488,7 @@ class ApprovalCasGuard:
                         else (err_body.get("error") if isinstance(err_body, dict) else None)
                     )
                     if err_code == "preview_already_used":
-                        if self._store is not None and self._store.get_tx(idem_key):
-                            self._store.update_tx(idem_key, state="UNKNOWN_NEEDS_REVIEW")
-                        return {
+                        unknown_resp: dict[str, Any] = {
                             "ok": False,
                             "status_code": 409,
                             "tx_state": "UNKNOWN_NEEDS_REVIEW",
@@ -473,6 +497,12 @@ class ApprovalCasGuard:
                                 "下游订单可能已实际扣款，严禁按未扣款处理，请立即人工核对！"
                             ),
                         }
+                        self._record_unknown_needs_review(idem_key, client_ref, unknown_resp)
+                        if self._gate is not None:
+                            self._gate.set_grant_status(preview_token, "INVALIDATED")
+                        elif self._store is not None:
+                            self._store.update_grant_status(preview_token, "INVALIDATED")
+                        return unknown_resp
 
                 if self._gate is not None:
                     self._gate.set_grant_status(preview_token, "INVALIDATED")

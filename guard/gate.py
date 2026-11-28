@@ -89,14 +89,19 @@ class PreviewGateGuard:
         if preview_token in self._grants:
             self._grants[preview_token].status = status
 
-    def _lookup_tx_state(self, preview_token: str) -> str | None:
+    def _lookup_tx_record(self, preview_token: str) -> dict[str, Any] | None:
         idem_key = f"prv:{preview_token}"
         if self._store is not None:
-            row = self._store.get_tx(idem_key)
-            return row["state"] if row else None
+            return self._store.get_tx(idem_key)
         if self._idemp is not None:
             rec = self._idemp.get_record(idem_key)
-            return rec.state if rec else None
+            if rec is not None:
+                return {
+                    "idempotency_key": rec.idempotency_key,
+                    "client_ref": rec.client_ref,
+                    "state": rec.state,
+                    "response_snapshot": rec.response_snapshot,
+                }
         return None
 
     def preview_order(self, sku: str, qty: int) -> dict[str, Any]:
@@ -162,8 +167,8 @@ class PreviewGateGuard:
 
             # 终态优先保护：若该 preview_token 此前已进入 UNKNOWN_NEEDS_REVIEW，
             # 严禁再进入 CAS 或补偿释放，直接 409 拦截转人工！
-            tx_state = self._lookup_tx_state(preview_token)
-            if tx_state == "UNKNOWN_NEEDS_REVIEW":
+            tx_rec = self._lookup_tx_record(preview_token)
+            if tx_rec is not None and tx_rec["state"] == "UNKNOWN_NEEDS_REVIEW":
                 return {
                     "ok": False,
                     "status_code": 409,
@@ -179,8 +184,28 @@ class PreviewGateGuard:
                     f"非法或伪造的 preview_token={preview_token!r}，未在门禁白名单中登记。",
                 )
 
-            # 死检 3：凭证必须处于未消耗的 ISSUED 状态（单次使用语义）
+            # 死检 3：先核验 SKU 与数量未被篡改；
+            # 若凭证为 CONSUMED 且账本为同单号 SUCCEEDED，放行至幂等层原样重放原成交回执（打通端到端幂等重放）！
+            if grant.sku != sku or grant.qty != qty:
+                return self._reject(
+                    "preview_mismatch",
+                    f"参数篡改拦截！预占为 ({grant.sku}×{grant.qty})，下单却提交 ({sku}×{qty})。",
+                )
+
             if grant.status != "ISSUED":
+                if (
+                    grant.status == "CONSUMED"
+                    and tx_rec is not None
+                    and tx_rec["state"] == "SUCCEEDED"
+                    and tx_rec["client_ref"] == client_ref
+                    and self._idemp is not None
+                ):
+                    return self._next_submit(
+                        sku=sku,
+                        qty=qty,
+                        client_ref=client_ref,
+                        preview_token=preview_token,
+                    )
                 return self._reject(
                     "preview_token_not_active",
                     f"凭证 {preview_token!r} 当前状态为 {grant.status}，禁止重复使用。",
@@ -192,13 +217,6 @@ class PreviewGateGuard:
                 return self._reject(
                     "preview_token_expired",
                     f"凭证 {preview_token!r} 已过期，请重新调用 preview_order 预占。",
-                )
-
-            # 死检 5：SKU 与数量必须和预占小票完全一致（防“预占 1 把，下单偷改 5 把”）
-            if grant.sku != sku or grant.qty != qty:
-                return self._reject(
-                    "preview_mismatch",
-                    f"参数篡改拦截！预占为 ({grant.sku}×{grant.qty})，下单却提交 ({sku}×{qty})。",
                 )
 
             # 死检 6（可选硬预算红线）：防 F06 注入诱导超额采购，并同步补偿释放预占库存防僵尸锁

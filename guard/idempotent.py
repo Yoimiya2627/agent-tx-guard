@@ -54,7 +54,7 @@ class IdempotentOrderGuard:
         *,
         store: Any | None = None,
         lock_backend: LockBackend | None = None,
-        in_flight_timeout_seconds: float = 30.0,
+        in_flight_timeout_seconds: float = 60.0,
     ) -> None:
         self._tools = tools
         self._store = store
@@ -127,6 +127,41 @@ class IdempotentOrderGuard:
             )
             self._ledger[idem_key] = rec
             self._ref_to_key[safe_ref] = idem_key
+
+    def record_unknown_needs_review(
+        self,
+        idem_key: str,
+        client_ref: str,
+        response_snapshot: dict[str, Any],
+    ) -> None:
+        """兜底落账 UNKNOWN_NEEDS_REVIEW（支持持久化与内存双模式，防止后续重试或误判未扣款）。"""
+        if self._store is not None:
+            self._store.record_unknown_needs_review(idem_key, client_ref, response_snapshot)
+            return
+        with self._mem_lock:
+            existing = self._ledger.get(idem_key)
+            if existing is not None:
+                if existing.state != "SUCCEEDED":
+                    existing.state = "UNKNOWN_NEEDS_REVIEW"
+                    existing.version += 1
+                    existing.response_snapshot = response_snapshot
+                    existing.updated_at = _utc_now()
+                return
+            safe_ref = f"unk:{idem_key}" if client_ref in self._ref_to_key else client_ref
+            rec = LedgerRecord(
+                idempotency_key=idem_key,
+                client_ref=safe_ref,
+                state="UNKNOWN_NEEDS_REVIEW",
+                response_snapshot=response_snapshot,
+                updated_at=_utc_now(),
+            )
+            self._ledger[idem_key] = rec
+            self._ref_to_key[safe_ref] = idem_key
+
+    def _touch_in_flight(self, rec: LedgerRecord) -> None:
+        rec.updated_at = _utc_now()
+        if self._store is not None and hasattr(self._store, "touch_tx"):
+            self._store.touch_tx(rec.idempotency_key)
 
     def _save_state(
         self,
@@ -384,8 +419,9 @@ class IdempotentOrderGuard:
             )
             return reconciled
 
-        # 情况 B（F03 真超时 / 崩溃前未扣款）：精确确认本次交易未成单 -> 用原 client_ref 安全补发 1 次！
+        # 情况 B（F03 真超时 / 崩溃前未扣款）：精确确认本次交易未成单 -> 刷新心跳并用原 client_ref 安全补发 1 次！
         print("🔄 [对账破案 - F03 真超时] 查单确认本次交易未扣款，正在使用原单号安全补发 1 次...")
+        self._touch_in_flight(rec)
         try:
             retry_res = self._tools.submit_order(
                 sku=sku,

@@ -3,11 +3,13 @@
 严格遵循 SPEC.md 单向依赖架构：
 - 仅依赖 `guard.*` 仓储/护栏并通过 `httpx` 访问 `mock_supplier`（8001）；
 - 严禁直接导入 `mock_supplier.db`，确保物理隔离防作弊；
-- 对外暴露审批工单查询/乐观锁审批决策、交易账本查询与只读快照代理接口。
+- 审批工单持久化绑定 `run_id`，跨会话拒绝补偿精确释放对应 `run_id` 的预占库存；
+- 支持可选 `GUARD_API_TOKEN`（`X-Guard-Token` 请求头）鉴权保护审批写接口。
 """
 
 from __future__ import annotations
 
+import hmac
 import os
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -15,7 +17,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from guard.approval import ApprovalCasGuard
@@ -24,6 +26,7 @@ from guard.store import GuardStore, SqliteGuardStore, build_guard_store
 
 
 class CreateApprovalIn(BaseModel):
+    run_id: str = Field(default="demo", min_length=1, max_length=64)
     preview_token: str = Field(min_length=1, max_length=64)
     sku: str = Field(min_length=1, max_length=32)
     qty: int = Field(gt=0)
@@ -42,8 +45,10 @@ def create_guard_api(
     supplier_client: SupplierClient | None = None,
     supplier_base_url: str | None = None,
     run_id: str = "demo",
+    guard_api_token: str | None = None,
 ) -> FastAPI:
     base_url = (supplier_base_url or os.getenv("SUPPLIER_BASE_URL", "http://127.0.0.1:8001")).rstrip("/")
+    expected_token = guard_api_token if guard_api_token is not None else os.getenv("GUARD_API_TOKEN")
     owns_store = store is None
     owns_client = supplier_client is None
 
@@ -53,6 +58,17 @@ def create_guard_api(
 
     client: SupplierClient = supplier_client or HttpSupplierClient(base_url=base_url, run_id=run_id)
     cas = ApprovalCasGuard(client, store=store, require_explicit_approval=True)
+
+    def require_guard_auth(
+        x_guard_token: str | None = Header(default=None, alias="X-Guard-Token"),
+    ) -> None:
+        if not expected_token:
+            return
+        if not x_guard_token or not hmac.compare_digest(x_guard_token, expected_token):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "guard_auth_required", "message": "Invalid or missing X-Guard-Token"},
+            )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -78,7 +94,7 @@ def create_guard_api(
     def health() -> dict[str, str]:
         return {"status": "ok", "guard_backend": getattr(store, "backend_name", "custom")}
 
-    @app.post("/approvals")
+    @app.post("/approvals", dependencies=[Depends(require_guard_auth)])
     def create_approval(req: CreateApprovalIn) -> dict[str, Any]:
         ticket = cas.create_ticket(
             preview_token=req.preview_token,
@@ -86,10 +102,12 @@ def create_guard_api(
             qty=req.qty,
             approved_max_price=req.approved_max_price,
             snapshot_stock=req.snapshot_stock,
+            run_id=req.run_id,
         )
         return {
             "ticket_id": ticket.ticket_id,
             "approval_id": ticket.approval_id,
+            "run_id": ticket.run_id,
             "preview_token": ticket.preview_token,
             "sku": ticket.sku,
             "qty": ticket.qty,
@@ -108,6 +126,7 @@ def create_guard_api(
         return {
             "ticket_id": ticket.ticket_id,
             "approval_id": ticket.approval_id,
+            "run_id": ticket.run_id,
             "preview_token": ticket.preview_token,
             "sku": ticket.sku,
             "qty": ticket.qty,
@@ -118,7 +137,7 @@ def create_guard_api(
             "version": ticket.version,
         }
 
-    @app.post("/approvals/{ticket_id}/decide")
+    @app.post("/approvals/{ticket_id}/decide", dependencies=[Depends(require_guard_auth)])
     def decide_approval(ticket_id: str, req: DecideApprovalIn) -> dict[str, Any]:
         res = cas.decide_ticket(
             ticket_id,

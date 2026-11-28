@@ -146,6 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_tx_ledger_session
 CREATE TABLE IF NOT EXISTS guard.approval_tickets (
     ticket_id          VARCHAR(64)    PRIMARY KEY,
     session_id         VARCHAR(64)    NOT NULL DEFAULT 'default',
+    run_id             VARCHAR(64)    NOT NULL DEFAULT 'demo',
     idempotency_key    VARCHAR(64)    NOT NULL,
     preview_token      VARCHAR(64),
     sku                VARCHAR(32)    NOT NULL DEFAULT '',

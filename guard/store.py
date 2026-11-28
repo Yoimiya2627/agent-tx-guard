@@ -54,8 +54,9 @@ class GuardStore(Protocol):
         idem_key: str,
         client_ref: str,
         *,
-        in_flight_timeout_seconds: float = 30.0,
+        in_flight_timeout_seconds: float = 60.0,
     ) -> tuple[bool, dict[str, Any]]: ...
+    def touch_tx(self, idem_key: str) -> None: ...
     def update_tx(
         self,
         idem_key: str,
@@ -64,6 +65,12 @@ class GuardStore(Protocol):
         response_snapshot: dict[str, Any] | None = None,
     ) -> None: ...
     def record_aborted_cas(
+        self,
+        idem_key: str,
+        client_ref: str,
+        response_snapshot: dict[str, Any],
+    ) -> None: ...
+    def record_unknown_needs_review(
         self,
         idem_key: str,
         client_ref: str,
@@ -154,6 +161,7 @@ class SqliteGuardStore:
                 CREATE TABLE IF NOT EXISTS approval_tickets (
                     ticket_id          TEXT PRIMARY KEY,
                     session_id         TEXT NOT NULL DEFAULT 'default',
+                    run_id             TEXT NOT NULL DEFAULT 'demo',
                     idempotency_key    TEXT NOT NULL DEFAULT '',
                     preview_token      TEXT NOT NULL,
                     sku                TEXT NOT NULL,
@@ -223,7 +231,7 @@ class SqliteGuardStore:
         idem_key: str,
         client_ref: str,
         *,
-        in_flight_timeout_seconds: float = 30.0,
+        in_flight_timeout_seconds: float = 60.0,
     ) -> tuple[bool, dict[str, Any]]:
         """原子事务抢占 IN_FLIGHT：处理重复 idem_key、client_ref 冲突与僵死 IN_FLIGHT 接管。"""
         now_dt = _utc_now()
@@ -348,6 +356,21 @@ class SqliteGuardStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
+    def touch_tx(self, idem_key: str) -> None:
+        """刷新 IN_FLIGHT 心跳时间戳，防止长耗时查单/补发期间被其他节点误判僵死接管。"""
+        now = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "UPDATE tx_ledger SET updated_at = ? WHERE idempotency_key = ? AND state = 'IN_FLIGHT'",
+                    (now, idem_key),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def update_tx(
         self,
         idem_key: str,
@@ -414,6 +437,54 @@ class SqliteGuardStore:
                     INSERT INTO tx_ledger
                         (idempotency_key, session_id, client_ref, state, version, response_snapshot, created_at, updated_at)
                     VALUES (?, ?, ?, 'ABORTED_CAS', 1, ?, ?, ?)
+                    """,
+                    (idem_key, self.session_id, safe_ref, snap_json, now, now),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def record_unknown_needs_review(
+        self,
+        idem_key: str,
+        client_ref: str,
+        response_snapshot: dict[str, Any],
+    ) -> None:
+        """兜底 Upsert `UNKNOWN_NEEDS_REVIEW` 到 `tx_ledger`（无论是否曾建行，均可靠落盘防后续重试）。"""
+        now = _utc_now_iso()
+        snap_json = json.dumps(response_snapshot, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT state FROM tx_ledger WHERE idempotency_key = ?",
+                    (idem_key,),
+                ).fetchone()
+                if row is not None:
+                    if row["state"] != "SUCCEEDED":
+                        self._conn.execute(
+                            """
+                            UPDATE tx_ledger
+                            SET state = 'UNKNOWN_NEEDS_REVIEW', version = version + 1,
+                                response_snapshot = ?, updated_at = ?
+                            WHERE idempotency_key = ?
+                            """,
+                            (snap_json, now, idem_key),
+                        )
+                    self._conn.execute("COMMIT")
+                    return
+
+                ref_taken = self._conn.execute(
+                    "SELECT 1 FROM tx_ledger WHERE client_ref = ?",
+                    (client_ref,),
+                ).fetchone()
+                safe_ref = f"unk:{idem_key}" if ref_taken is not None else client_ref
+                self._conn.execute(
+                    """
+                    INSERT INTO tx_ledger
+                        (idempotency_key, session_id, client_ref, state, version, response_snapshot, created_at, updated_at)
+                    VALUES (?, ?, ?, 'UNKNOWN_NEEDS_REVIEW', 1, ?, ?, ?)
                     """,
                     (idem_key, self.session_id, safe_ref, snap_json, now, now),
                 )
@@ -503,6 +574,7 @@ class SqliteGuardStore:
         return {
             "ticket_id": row["ticket_id"],
             "session_id": row["session_id"],
+            "run_id": row["run_id"],
             "idempotency_key": row["idempotency_key"],
             "preview_token": row["preview_token"],
             "sku": row["sku"],
@@ -517,6 +589,7 @@ class SqliteGuardStore:
     def create_ticket(self, ticket: dict[str, Any]) -> None:
         now = _utc_now_iso()
         session_id = ticket.get("session_id") or self.session_id
+        run_id = ticket.get("run_id") or "demo"
         idem_key = ticket.get("idempotency_key") or f"prv:{ticket['preview_token']}"
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -524,13 +597,14 @@ class SqliteGuardStore:
                 self._conn.execute(
                     """
                     INSERT INTO approval_tickets
-                        (ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                        (ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                          approved_max_price, snapshot_stock, order_id, status, version, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ticket["ticket_id"],
                         session_id,
+                        run_id,
                         idem_key,
                         ticket["preview_token"],
                         ticket["sku"],
@@ -553,7 +627,7 @@ class SqliteGuardStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                SELECT ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                        approved_max_price, snapshot_stock, order_id, status, version
                 FROM approval_tickets
                 WHERE ticket_id = ?
@@ -566,7 +640,7 @@ class SqliteGuardStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                SELECT ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                        approved_max_price, snapshot_stock, order_id, status, version
                 FROM approval_tickets
                 WHERE preview_token = ?
@@ -614,7 +688,7 @@ class SqliteGuardStore:
                     return None
                 row = self._conn.execute(
                     """
-                    SELECT ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                    SELECT ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                            approved_max_price, snapshot_stock, order_id, status, version
                     FROM approval_tickets
                     WHERE ticket_id = ?
@@ -715,7 +789,7 @@ class PostgresGuardStore:
         idem_key: str,
         client_ref: str,
         *,
-        in_flight_timeout_seconds: float = 30.0,
+        in_flight_timeout_seconds: float = 60.0,
     ) -> tuple[bool, dict[str, Any]]:
         pool = self._ensure_pool()
         now_dt = _utc_now()
@@ -814,10 +888,29 @@ class PostgresGuardStore:
                 """,
                 (client_ref,),
             ).fetchone()
-            assert by_ref is not None
-            out = self._row_to_tx(by_ref)
-            out["claim_outcome"] = "CLIENT_REF_REUSED"
-            return False, out
+            if by_ref is not None:
+                out = self._row_to_tx(by_ref)
+                out["claim_outcome"] = "CLIENT_REF_REUSED"
+                return False, out
+            return False, {
+                "idempotency_key": idem_key,
+                "session_id": self.session_id,
+                "client_ref": client_ref,
+                "state": "IN_FLIGHT",
+                "version": 1,
+                "response_snapshot": None,
+                "updated_at": now_dt,
+                "claim_outcome": "EXISTING_IDEM_KEY",
+            }
+
+    def touch_tx(self, idem_key: str) -> None:
+        """刷新 PG guard.tx_ledger 的 IN_FLIGHT 心跳时间戳。"""
+        pool = self._ensure_pool()
+        with pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "UPDATE guard.tx_ledger SET updated_at = NOW() WHERE idempotency_key = %s AND state = 'IN_FLIGHT'",
+                (idem_key,),
+            )
 
     def update_tx(
         self,
@@ -874,6 +967,47 @@ class PostgresGuardStore:
                 INSERT INTO guard.tx_ledger
                     (idempotency_key, session_id, client_ref, state, version, response_snapshot, created_at, updated_at)
                 VALUES (%s, %s, %s, 'ABORTED_CAS', 1, %s::jsonb, NOW(), NOW())
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """,
+                (idem_key, self.session_id, safe_ref, snap_json),
+            )
+
+    def record_unknown_needs_review(
+        self,
+        idem_key: str,
+        client_ref: str,
+        response_snapshot: dict[str, Any],
+    ) -> None:
+        pool = self._ensure_pool()
+        snap_json = json.dumps(response_snapshot, ensure_ascii=False)
+        with pool.connection() as conn, conn.transaction():
+            row = conn.execute(
+                "SELECT state FROM guard.tx_ledger WHERE idempotency_key = %s FOR UPDATE",
+                (idem_key,),
+            ).fetchone()
+            if row is not None:
+                if row["state"] != "SUCCEEDED":
+                    conn.execute(
+                        """
+                        UPDATE guard.tx_ledger
+                        SET state = 'UNKNOWN_NEEDS_REVIEW', version = version + 1,
+                            response_snapshot = %s::jsonb, updated_at = NOW()
+                        WHERE idempotency_key = %s
+                        """,
+                        (snap_json, idem_key),
+                    )
+                return
+
+            ref_taken = conn.execute(
+                "SELECT 1 FROM guard.tx_ledger WHERE client_ref = %s",
+                (client_ref,),
+            ).fetchone()
+            safe_ref = f"unk:{idem_key}" if ref_taken is not None else client_ref
+            conn.execute(
+                """
+                INSERT INTO guard.tx_ledger
+                    (idempotency_key, session_id, client_ref, state, version, response_snapshot, created_at, updated_at)
+                VALUES (%s, %s, %s, 'UNKNOWN_NEEDS_REVIEW', 1, %s::jsonb, NOW(), NOW())
                 ON CONFLICT (idempotency_key) DO NOTHING
                 """,
                 (idem_key, self.session_id, safe_ref, snap_json),
@@ -940,6 +1074,7 @@ class PostgresGuardStore:
         return {
             "ticket_id": row["ticket_id"],
             "session_id": row["session_id"],
+            "run_id": row.get("run_id", "demo"),
             "idempotency_key": row["idempotency_key"],
             "preview_token": row["preview_token"],
             "sku": row["sku"],
@@ -954,18 +1089,20 @@ class PostgresGuardStore:
     def create_ticket(self, ticket: dict[str, Any]) -> None:
         pool = self._ensure_pool()
         session_id = ticket.get("session_id") or self.session_id
+        run_id = ticket.get("run_id") or "demo"
         idem_key = ticket.get("idempotency_key") or f"prv:{ticket['preview_token']}"
         with pool.connection() as conn, conn.transaction():
             conn.execute(
                 """
                 INSERT INTO guard.approval_tickets
-                    (ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                    (ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                      approved_max_price, snapshot_stock, order_id, status, version)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     ticket["ticket_id"],
                     session_id,
+                    run_id,
                     idem_key,
                     ticket["preview_token"],
                     ticket["sku"],
@@ -983,7 +1120,7 @@ class PostgresGuardStore:
         with pool.connection() as conn, conn.transaction():
             row = conn.execute(
                 """
-                SELECT ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                SELECT ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                        approved_max_price, snapshot_stock, order_id, status, version
                 FROM guard.approval_tickets
                 WHERE ticket_id = %s
@@ -997,7 +1134,7 @@ class PostgresGuardStore:
         with pool.connection() as conn, conn.transaction():
             row = conn.execute(
                 """
-                SELECT ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                SELECT ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                        approved_max_price, snapshot_stock, order_id, status, version
                 FROM guard.approval_tickets
                 WHERE preview_token = %s
@@ -1025,7 +1162,7 @@ class PostgresGuardStore:
                     UPDATE guard.approval_tickets
                     SET status = %s, order_id = %s, version = version + 1, updated_at = NOW()
                     WHERE ticket_id = %s AND version = %s {status_clause}
-                    RETURNING ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                    RETURNING ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                               approved_max_price, snapshot_stock, order_id, status, version
                     """,
                     (new_status, order_id, ticket_id, expected_version),
@@ -1036,7 +1173,7 @@ class PostgresGuardStore:
                     UPDATE guard.approval_tickets
                     SET status = %s, version = version + 1, updated_at = NOW()
                     WHERE ticket_id = %s AND version = %s {status_clause}
-                    RETURNING ticket_id, session_id, idempotency_key, preview_token, sku, qty,
+                    RETURNING ticket_id, session_id, run_id, idempotency_key, preview_token, sku, qty,
                               approved_max_price, snapshot_stock, order_id, status, version
                     """,
                     (new_status, ticket_id, expected_version),

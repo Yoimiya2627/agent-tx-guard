@@ -32,7 +32,7 @@ class GuardPipeline:
         lock_backend: LockBackend | None = None,
         max_order_amount: Decimal | None = None,
         require_explicit_approval: bool = False,
-        in_flight_timeout_seconds: float = 30.0,
+        in_flight_timeout_seconds: float = 60.0,
     ) -> None:
         self.tools = tools
         self.flags = flags or GuardFlags.all_on()
@@ -92,6 +92,7 @@ class GuardPipeline:
         qty: int,
         approved_max_price: Decimal | None = None,
         snapshot_stock: int | None = None,
+        run_id: str | None = None,
     ) -> ApprovalTicket:
         if self.cas is None:
             raise RuntimeError("Cannot create approval ticket when GUARD_CAS is disabled")
@@ -114,6 +115,7 @@ class GuardPipeline:
             qty=qty,
             approved_max_price=approved_max_price,
             snapshot_stock=snapshot_stock,
+            run_id=run_id or getattr(self.tools, "run_id", "demo"),
         )
 
     def decide_approval_ticket(

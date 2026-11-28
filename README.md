@@ -80,3 +80,5 @@ ruff check mock_supplier guard agent api ui tests
 # Real PG 16 role-isolation integration tests (auto-skips if local PG 16 is not running):
 pytest -v -m pg_integration
 ```
+
+> **Verification Scope Note**: Local unit/integration tests fully verify the SQLite WAL backend, FastAPI endpoints, LangGraph replay-safe HITL `interrupt`/`Command` flow, AST unidirectional layer boundaries, and C-level SQLite `set_authorizer` 3-role simulation. `PostgresGuardStore` and `RedisDistributedLockBackend` are verified via contract/mock tests in zero-Docker environments; run `docker compose up -d && pip install -e ".[dev]" && pytest -v -m pg_integration` in a Docker-enabled host to exercise live PostgreSQL 16 `GRANT/REVOKE` isolation and Redis 7 locking before final M3 release.

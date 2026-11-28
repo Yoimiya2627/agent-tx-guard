@@ -36,7 +36,7 @@ class SupplierClient(Protocol):
 
     def lookup_order_by_ref(self, client_ref: str) -> dict[str, Any]: ...
 
-    def release_preview(self, preview_token: str) -> dict[str, Any]: ...
+    def release_preview(self, preview_token: str, *, run_id: str | None = None) -> dict[str, Any]: ...
 
 
 class HttpSupplierClient:
@@ -162,11 +162,12 @@ class HttpSupplierClient:
         encoded_ref = quote(client_ref, safe="")
         return self._request("GET", f"/orders/by-ref/{encoded_ref}", params={"run_id": self.run_id})
 
-    def release_preview(self, preview_token: str) -> dict[str, Any]:
+    def release_preview(self, preview_token: str, *, run_id: str | None = None) -> dict[str, Any]:
         """COMPENSATION (guard Saga rollback): release locked preview stock."""
         encoded_token = quote(preview_token, safe="")
+        target_run_id = run_id or self.run_id
         return self._request(
             "POST",
             f"/preview/{encoded_token}/release",
-            params={"run_id": self.run_id},
+            params={"run_id": target_run_id},
         )

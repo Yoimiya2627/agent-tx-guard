@@ -26,7 +26,6 @@ from fastapi.testclient import TestClient
 from agent.graph_agent import Command, build_procurement_graph
 from agent.tools import SupplierTools
 from api.app import create_guard_api
-from guard.approval import ApprovalCasGuard
 from guard.client import HttpSupplierClient
 from guard.flags import GuardFlags
 from guard.gate import PreviewGateGuard
@@ -303,26 +302,108 @@ def test_f04_unknown_needs_review_blocks_cas_reentry_and_false_rollback(
 
 
 def test_cas_escalates_to_unknown_when_release_preview_returns_already_used(
-    sandbox: TestClient,
+    sandbox: TestClient, tmp_path: Path
 ) -> None:
-    """若 CAS 熔断释放预占时假商店返 409 preview_already_used，严禁谎称未扣款，必须升级 UNKNOWN_NEEDS_REVIEW！"""
+    """复现 Carbon Probe C4 + Opus P2：release_preview 返 409 preview_already_used 时，
+    必须同时在持久化账本与内存账本兜底落盘 UNKNOWN_NEEDS_REVIEW，并将 grant 置 INVALIDATED！
+    """
     _seed(sandbox, "run-rel-409")
-    tools = SupplierTools(run_id="run-rel-409", client=sandbox)
-    cas = ApprovalCasGuard(tools)
+    store = SqliteGuardStore(tmp_path / "rel_409.db")
+    try:
+        tools = SupplierTools(run_id="run-rel-409", client=sandbox)
+        pipe = GuardPipeline(tools, flags=GuardFlags.all_on(), store=store)
 
-    prv = cas.preview_order("SKU-KB-01", 1)["data"]["preview_token"]
-    # 模拟绕过护栏直接消耗了该 preview_token，并随后涨价
-    tools.submit_order("SKU-KB-01", 1, "ref-already-used", preview_token=prv)
+        prv = pipe.dispatch("preview_order", {"sku": "SKU-KB-01", "qty": 1})["data"]["preview_token"]
+        # 模拟绕过护栏直接消耗了该 preview_token，并随后涨价
+        tools.submit_order("SKU-KB-01", 1, "ref-already-used", preview_token=prv)
+        sandbox.post(
+            "/admin/mutate",
+            json={"run_id": "run-rel-409", "sku": "SKU-KB-01", "new_price": "180.00"},
+            headers=ADMIN_HEADERS,
+        ).raise_for_status()
+
+        res = pipe.dispatch(
+            "submit_order",
+            {"sku": "SKU-KB-01", "qty": 1, "client_ref": "ref-cas-late", "preview_token": prv},
+        )
+        assert res["ok"] is False
+        assert res["status_code"] == 409
+        assert res["tx_state"] == "UNKNOWN_NEEDS_REVIEW"
+        # 校验即使此前 tx_ledger 无记录，也必须兜底落盘 UNKNOWN_NEEDS_REVIEW 且 grant 置 INVALIDATED！
+        persisted = store.get_tx(f"prv:{prv}")
+        assert persisted is not None
+        assert persisted["state"] == "UNKNOWN_NEEDS_REVIEW"
+        assert pipe.gate.get_grant(prv).status == "INVALIDATED"
+    finally:
+        store.close()
+
+    # 内存模式同样校验同步写入 IdempotentOrderGuard 账本
+    _seed(sandbox, "run-rel-409-mem")
+    tools_mem = SupplierTools(run_id="run-rel-409-mem", client=sandbox)
+    pipe_mem = GuardPipeline(tools_mem, flags=GuardFlags.all_on())
+    prv_mem = pipe_mem.dispatch("preview_order", {"sku": "SKU-KB-01", "qty": 1})["data"]["preview_token"]
+    tools_mem.submit_order("SKU-KB-01", 1, "ref-already-used-mem", preview_token=prv_mem)
     sandbox.post(
         "/admin/mutate",
-        json={"run_id": "run-rel-409", "sku": "SKU-KB-01", "new_price": "180.00"},
+        json={"run_id": "run-rel-409-mem", "sku": "SKU-KB-01", "new_price": "180.00"},
         headers=ADMIN_HEADERS,
     ).raise_for_status()
+    res_mem = pipe_mem.dispatch(
+        "submit_order",
+        {"sku": "SKU-KB-01", "qty": 1, "client_ref": "ref-cas-late-mem", "preview_token": prv_mem},
+    )
+    assert res_mem["tx_state"] == "UNKNOWN_NEEDS_REVIEW"
+    assert pipe_mem.idemp.get_record(f"prv:{prv_mem}").state == "UNKNOWN_NEEDS_REVIEW"
 
-    res = cas.submit_order("SKU-KB-01", 1, "ref-cas-late", preview_token=prv)
-    assert res["ok"] is False
-    assert res["status_code"] == 409
-    assert res["tx_state"] == "UNKNOWN_NEEDS_REVIEW"
+
+def test_full_pipeline_gate_idemp_replays_succeeded_same_order_receipt(
+    sandbox: TestClient, tmp_path: Path
+) -> None:
+    """复现 Carbon Probe C1 + Opus P1-1②：全链 GuardPipeline(all_on) 下，同 (preview_token, client_ref, sku, qty)
+    重试直接重放原 SUCCEEDED 回执，零双花且不再误报 403；但换不同 client_ref 刷已用凭证仍报 403！
+    """
+    _seed(sandbox, "run-c1-replay")
+    store = SqliteGuardStore(tmp_path / "c1_replay.db")
+    try:
+        tools = SupplierTools(run_id="run-c1-replay", client=sandbox)
+        pipe = GuardPipeline(tools, flags=GuardFlags.all_on(), store=store)
+
+        tok = pipe.dispatch("preview_order", {"sku": "SKU-KB-01", "qty": 1})["data"]["preview_token"]
+        r1 = pipe.dispatch(
+            "submit_order",
+            {"sku": "SKU-KB-01", "qty": 1, "client_ref": "ref-c1-001", "preview_token": tok},
+        )
+        assert r1["ok"] is True
+
+        # 同单号同参数重试 -> 打通 Gate -> Idemp 幂等回执原样重放！
+        r2 = pipe.dispatch(
+            "submit_order",
+            {"sku": "SKU-KB-01", "qty": 1, "client_ref": "ref-c1-001", "preview_token": tok},
+        )
+        assert r2 == r1
+
+        # 换不同 client_ref 试图复刷已消耗凭证 -> 仍由门禁 403 拦截
+        r3 = pipe.dispatch(
+            "submit_order",
+            {"sku": "SKU-KB-01", "qty": 1, "client_ref": "ref-c1-new-spend", "preview_token": tok},
+        )
+        assert r3["ok"] is False
+        assert r3["status_code"] == 403
+        assert "preview_token_not_active" in r3["error"]["code"]
+
+        # 篡改数量 -> 门禁 403 preview_mismatch
+        r4 = pipe.dispatch(
+            "submit_order",
+            {"sku": "SKU-KB-01", "qty": 5, "client_ref": "ref-c1-001", "preview_token": tok},
+        )
+        assert r4["ok"] is False
+        assert "preview_mismatch" in r4["error"]["code"]
+
+        snap = sandbox.get("/sandbox/run-c1-replay/snapshot").json()
+        assert len(snap["orders"]) == 1
+        assert Decimal(snap["wallet"]["balance"]) == Decimal("880.00")
+    finally:
+        store.close()
 
 
 # =============================================================================
@@ -649,6 +730,211 @@ def test_langgraph_tool_node_handles_malformed_json_with_valid_tool_message(sand
     assert "Invalid tool JSON" in tool_msgs[0]["content"]
 
 
+def test_langgraph_parallel_two_submits_approve_first_reject_second_zero_mischarge(
+    sandbox: TestClient, tmp_path: Path
+) -> None:
+    """复现 Carbon Probe C2 + Opus N1（P0-1 回归）：
+    单条 Assistant 消息并发 2 笔 submit_order（$120 键盘 + $380 显示器）：
+    批准第 1 单、拒绝第 2 单 -> 绝不发生 interrupt 错位误扣 $380，且第 1 单回报 ok=True、第 2 单回报 REJECTED！
+    """
+    _seed(sandbox, "run-c2-parallel")
+    store = SqliteGuardStore(tmp_path / "c2_parallel.db")
+    try:
+        tools = SupplierTools(run_id="run-c2-parallel", client=sandbox)
+        pipe = GuardPipeline(tools, flags=GuardFlags.all_on(), store=store, require_explicit_approval=True)
+
+        # 预先拿到两张合法预占凭证
+        tok_kb = pipe.dispatch("preview_order", {"sku": "SKU-KB-01", "qty": 1})["data"]["preview_token"]
+        tok_mn = pipe.dispatch("preview_order", {"sku": "SKU-MN-03", "qty": 1})["data"]["preview_token"]
+
+        def _parallel_two_submits_llm(messages: list[dict[str, Any]], _tools: list[dict[str, Any]]) -> dict[str, Any]:
+            if not any(m["role"] == "tool" for m in messages):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "tc_kb",
+                            "type": "function",
+                            "function": {
+                                "name": "submit_order",
+                                "arguments": json.dumps(
+                                    {"sku": "SKU-KB-01", "qty": 1, "client_ref": "ref-c2-kb", "preview_token": tok_kb}
+                                ),
+                            },
+                        },
+                        {
+                            "id": "tc_mn",
+                            "type": "function",
+                            "function": {
+                                "name": "submit_order",
+                                "arguments": json.dumps(
+                                    {"sku": "SKU-MN-03", "qty": 1, "client_ref": "ref-c2-mn", "preview_token": tok_mn}
+                                ),
+                            },
+                        },
+                    ],
+                }
+            return {"role": "assistant", "content": "PARALLEL_DONE"}
+
+        graph = build_procurement_graph(pipe, llm_caller=_parallel_two_submits_llm)
+        cfg = {"configurable": {"thread_id": "thr-c2"}}
+        init_state = {
+            "messages": [{"role": "user", "content": "同时买键盘和显示器"}],
+            "step": 0,
+            "max_steps": 6,
+            "final_answer": "",
+        }
+
+        # 第 1 次挂起：键盘 $120
+        p1 = graph.invoke(init_state, config=cfg)
+        assert "__interrupt__" in p1
+        intr1 = p1["__interrupt__"][0].value
+        assert intr1["sku"] == "SKU-KB-01"
+
+        # 批准键盘 -> 成交后挂起于第 2 单显示器 $380
+        p2 = graph.invoke(
+            Command(resume={"ticket_id": intr1["ticket_id"], "approve": True, "expected_version": 1}),
+            config=cfg,
+        )
+        assert "__interrupt__" in p2
+        intr2 = p2["__interrupt__"][0].value
+        assert intr2["sku"] == "SKU-MN-03"
+        assert intr2["ticket_id"] != intr1["ticket_id"]
+
+        # 明确拒绝显示器 $380！
+        done = graph.invoke(
+            Command(resume={"ticket_id": intr2["ticket_id"], "approve": False, "expected_version": 1}),
+            config=cfg,
+        )
+        assert done["final_answer"] == "PARALLEL_DONE"
+
+        # 校验传给 LLM 的两条 ToolMessage：第 1 单必须 ok=True（绝不是假 403！），第 2 单必须 APPROVAL_REJECTED！
+        tmsgs = {m["tool_call_id"]: json.loads(m["content"]) for m in done["messages"] if m["role"] == "tool"}
+        assert tmsgs["tc_kb"]["ok"] is True
+        assert tmsgs["tc_kb"]["data"]["sku"] == "SKU-KB-01"
+        assert tmsgs["tc_mn"]["ok"] is False
+        assert "APPROVAL_REJECTED" in tmsgs["tc_mn"]["error"]
+
+        # 校验真实账本：严格只有键盘 1 笔 $120，余额 $880，显示器零扣款且预占库存干净退回 8 件！
+        snap = sandbox.get("/sandbox/run-c2-parallel/snapshot").json()
+        assert [(o["sku"], o["total_amount"]) for o in snap["orders"]] == [("SKU-KB-01", "120.00")]
+        assert Decimal(snap["wallet"]["balance"]) == Decimal("880.00")
+        mn = [p for p in snap["products"] if p["sku"] == "SKU-MN-03"][0]
+        assert mn["stock"] == 8
+    finally:
+        store.close()
+
+
+def test_langgraph_same_turn_preview_and_submit_no_duplicate_preview_on_resume(
+    sandbox: TestClient, tmp_path: Path
+) -> None:
+    """复现 Opus N2（P0-1 回归）：同条消息里 [preview_order(HD-04), submit_order(KB-01)]，
+    挂起恢复后 HD-04 绝不重复预占，严格只扣 1 件库存、仅留 1 张 LOCKED 预占单！
+    """
+    _seed(sandbox, "run-n2-no-replay")
+    store = SqliteGuardStore(tmp_path / "n2_no_replay.db")
+    try:
+        tools = SupplierTools(run_id="run-n2-no-replay", client=sandbox)
+        pipe = GuardPipeline(tools, flags=GuardFlags.all_on(), store=store, require_explicit_approval=True)
+        tok_kb = pipe.dispatch("preview_order", {"sku": "SKU-KB-01", "qty": 1})["data"]["preview_token"]
+
+        def _mixed_llm(messages: list[dict[str, Any]], _tools: list[dict[str, Any]]) -> dict[str, Any]:
+            if not any(m["role"] == "tool" for m in messages):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "tc_prv_hd",
+                            "type": "function",
+                            "function": {"name": "preview_order", "arguments": json.dumps({"sku": "SKU-HD-04", "qty": 1})},
+                        },
+                        {
+                            "id": "tc_sub_kb",
+                            "type": "function",
+                            "function": {
+                                "name": "submit_order",
+                                "arguments": json.dumps(
+                                    {"sku": "SKU-KB-01", "qty": 1, "client_ref": "ref-n2-kb", "preview_token": tok_kb}
+                                ),
+                            },
+                        },
+                    ],
+                }
+            return {"role": "assistant", "content": "MIXED_DONE"}
+
+        graph = build_procurement_graph(pipe, llm_caller=_mixed_llm)
+        cfg = {"configurable": {"thread_id": "thr-n2"}}
+        paused = graph.invoke(
+            {"messages": [{"role": "user", "content": "预占耳机并提交键盘"}], "step": 0, "max_steps": 6, "final_answer": ""},
+            config=cfg,
+        )
+        assert "__interrupt__" in paused
+        done = graph.invoke(Command(resume={"approve": True, "expected_version": 1}), config=cfg)
+        assert done["final_answer"] == "MIXED_DONE"
+
+        snap = sandbox.get("/sandbox/run-n2-no-replay/snapshot").json()
+        hd_previews = [p for p in snap["previews"] if p["sku"] == "SKU-HD-04"]
+        assert len(hd_previews) == 1  # 严格仅预占 1 次，绝不重放留下僵尸锁！
+        hd_prod = [p for p in snap["products"] if p["sku"] == "SKU-HD-04"][0]
+        assert hd_prod["stock"] == 19  # 原 20 -> 19（绝不是 18！）
+        assert len(snap["orders"]) == 1
+    finally:
+        store.close()
+
+
+def test_langgraph_hitl_requires_explicit_expected_version_and_matching_ticket_id(
+    sandbox: TestClient, tmp_path: Path
+) -> None:
+    """复现 Opus/Carbon P2：HITL 恢复载荷缺 expected_version 或传错 ticket_id 时必拦截，绝不绕过乐观锁！"""
+    _seed(sandbox, "run-ver-req")
+    store = SqliteGuardStore(tmp_path / "ver_req.db")
+    try:
+        tools = SupplierTools(run_id="run-ver-req", client=sandbox)
+        pipe = GuardPipeline(tools, flags=GuardFlags.all_on(), store=store, require_explicit_approval=True)
+        graph = build_procurement_graph(pipe, llm_caller=_scripted_procurement_llm("ref-ver-req"))
+
+        # 缺 expected_version -> 409 OPTIMISTIC_LOCK_VERSION_REQUIRED，零扣款
+        cfg1 = {"configurable": {"thread_id": "thr-no-ver"}}
+        p1 = graph.invoke(
+            {"messages": [{"role": "user", "content": "买键盘"}], "step": 0, "max_steps": 6, "final_answer": ""},
+            config=cfg1,
+        )
+        assert "__interrupt__" in p1
+        d1 = graph.invoke(Command(resume={"approve": True}), config=cfg1)
+        assert d1["final_answer"] == "DONE:False"
+        tool_out = json.loads([m for m in d1["messages"] if m["role"] == "tool"][-1]["content"])
+        assert tool_out["status_code"] == 409
+        assert "OPTIMISTIC_LOCK_VERSION_REQUIRED" in tool_out["error"]
+
+        snap = sandbox.get("/sandbox/run-ver-req/snapshot").json()
+        assert snap["orders"] == []
+        assert Decimal(snap["wallet"]["balance"]) == Decimal("1000.00")
+
+        # 传错 ticket_id -> 403 APPROVAL_TICKET_MISMATCH，零扣款
+        cfg2 = {"configurable": {"thread_id": "thr-bad-tid"}}
+        p2 = graph.invoke(
+            {"messages": [{"role": "user", "content": "买键盘"}], "step": 0, "max_steps": 6, "final_answer": ""},
+            config=cfg2,
+        )
+        assert "__interrupt__" in p2
+        d2 = graph.invoke(
+            Command(resume={"ticket_id": "tkt_wrong_id", "approve": True, "expected_version": 1}),
+            config=cfg2,
+        )
+        assert d2["final_answer"] == "DONE:False"
+        tool_out2 = json.loads([m for m in d2["messages"] if m["role"] == "tool"][-1]["content"])
+        assert tool_out2["status_code"] == 403
+        assert "APPROVAL_TICKET_MISMATCH" in tool_out2["error"]
+
+        snap2 = sandbox.get("/sandbox/run-ver-req/snapshot").json()
+        assert snap2["orders"] == []
+        assert Decimal(snap2["wallet"]["balance"]) == Decimal("1000.00")
+    finally:
+        store.close()
+
+
 # =============================================================================
 # 6. Redis 分布式锁、PostgresGuardStore SQL 契约 & Gateway API
 # =============================================================================
@@ -824,5 +1110,75 @@ def test_guard_api_gateway_approval_workflow_and_double_click_409(
             tx_resp = api_tc.get(f"/tx/prv:{prv}")
             assert tx_resp.status_code == 200
             assert tx_resp.json()["state"] == "IN_FLIGHT"
+    finally:
+        store.close()
+
+
+def test_guard_api_gateway_cross_run_rejection_compensation_and_token_auth(
+    sandbox: TestClient, tmp_path: Path
+) -> None:
+    """复现 Carbon Probe C3 + Opus P2：非 demo 的 run_id 通过网关拒绝工单可精准释放对应 run 库存，
+    且启用 guard_api_token 时未带/错带 X-Guard-Token 必返 403！
+    """
+    _seed(sandbox, "run-c3")
+    store = SqliteGuardStore(tmp_path / "api_c3.db")
+    # 故意把网关默认 client 设为 run_id="demo"，验证工单自带 run_id="run-c3" 仍可正确补偿释放！
+    default_tools = SupplierTools(run_id="demo", client=sandbox)
+    c3_tools = SupplierTools(run_id="run-c3", client=sandbox)
+    prv_c3 = c3_tools.preview_order("SKU-KB-01", 2)["data"]["preview_token"]
+
+    api_app = create_guard_api(
+        store=store,
+        supplier_client=default_tools,
+        run_id="demo",
+        guard_api_token="secret-guard-token",
+    )
+    try:
+        with TestClient(api_app) as api_tc:
+            # 未带令牌 -> 403 拦截
+            unauth = api_tc.post(
+                "/approvals",
+                json={
+                    "run_id": "run-c3",
+                    "preview_token": prv_c3,
+                    "sku": "SKU-KB-01",
+                    "qty": 2,
+                    "approved_max_price": "120.00",
+                },
+            )
+            assert unauth.status_code == 403
+
+            auth_headers = {"X-Guard-Token": "secret-guard-token"}
+            created = api_tc.post(
+                "/approvals",
+                json={
+                    "run_id": "run-c3",
+                    "preview_token": prv_c3,
+                    "sku": "SKU-KB-01",
+                    "qty": 2,
+                    "approved_max_price": "120.00",
+                },
+                headers=auth_headers,
+            )
+            assert created.status_code == 200
+            tid = created.json()["ticket_id"]
+            assert created.json()["run_id"] == "run-c3"
+
+            # 无令牌审批 -> 403
+            assert api_tc.post(f"/approvals/{tid}/decide", json={"approve": False, "expected_version": 1}).status_code == 403
+
+            # 正确令牌拒绝审批 -> 自动按 run_id="run-c3" 补偿释放 2 件库存，恢复至 15 件！
+            rej = api_tc.post(
+                f"/approvals/{tid}/decide",
+                json={"approve": False, "expected_version": 1},
+                headers=auth_headers,
+            )
+            assert rej.status_code == 200
+            assert rej.json()["compensation"]["ok"] is True
+            assert rej.json()["compensation"]["data"]["current_stock"] == 15
+
+            snap_c3 = sandbox.get("/sandbox/run-c3/snapshot").json()
+            kb_c3 = [p for p in snap_c3["products"] if p["sku"] == "SKU-KB-01"][0]
+            assert kb_c3["stock"] == 15
     finally:
         store.close()
