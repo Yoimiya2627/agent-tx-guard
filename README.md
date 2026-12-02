@@ -1,5 +1,8 @@
 # agent-tx-guard
 
+[![CI](https://github.com/Yoimiya2627/agent-tx-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Yoimiya2627/agent-tx-guard/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 面向工具调用 Agent 的写操作中间件与确定性故障测试沙盒。
 
 当 Agent 开始调用会改账、锁库存、扣款的写接口时，单靠 Prompt 约束挡不住几类典型故障：跳过预览直接下单、下游已扣款却返回 504 导致重试双扣、人工审批期间价格或库存变动、50KB 级工具返回体撑爆上下文并打穿 Prefix Cache。这个项目把这些防护收拢到 Agent 编排层（LangGraph）和外部业务 API 之间的中间件里，并配了一套带确定性故障注入的模拟供应商服务用于复现和验证。
@@ -19,7 +22,7 @@ flowchart LR
     SUP["mock_supplier :8001<br/>Deterministic Chaos API"]
     GDB[("guard.*<br/>PG 16 / SQLite WAL")]
     SDB[("supplier.*<br/>PG 16 / SQLite")]
-    REDIS[("Redis 7<br/>Distributed Lock")]
+    REDIS[("Redis 7（可选）<br/>默认用进程内锁")]
 
     UI -->|写操作 / 审批 / 审计| API
     UI -.->|只读快照| SUP
@@ -27,7 +30,7 @@ flowchart LR
     AGENT --> GUARD
     GUARD -->|HTTP| SUP
     GUARD --> GDB
-    GUARD --> REDIS
+    GUARD -.->|可选| REDIS
     SUP --> SDB
 ```
 
@@ -44,7 +47,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | F01 | 预览失败或未预览直接下单 | 工具分 `READ / STAGING / COMMIT` 三级，`submit_order` 强校验服务端签发且未过期的 `preview_token` | `GUARD_GATE` |
 | F02 | 假超时（下游已扣款但返回 504） | 幂等键绑定 `prv:{preview_token}`；遇 504 先查 `GET /orders/by-ref/{client_ref}`，已成单直接回放原单号 | `GUARD_IDEMP` |
-| F03 | 真超时（未落账且返回 504） | 查单确认未成单后携带原 `client_ref` 重试一次；跨 Token 复用同一 `client_ref` 返回 `409` | `GUARD_IDEMP` |
+| F03 | 真超时（未落账且返回 504） | 查单未查到时携带原 `client_ref` 重试一次（前提是上游查单结果可信，见[已知限制](#已知限制)）；跨 Token 复用同一 `client_ref` 返回 `409` | `GUARD_IDEMP` |
 | F04 | 下单与查单双超时 | 落库 `UNKNOWN_NEEDS_REVIEW` 挂起人工处理，后续门禁遇到未知态直接拦截 | `GUARD_IDEMP` + `GUARD_GATE` |
 | F05 | 审批期间涨价/售罄、重复点击审批 | 审批表用 `version` 乐观锁防双击（二次提交返回 `409`）；放行前做实时价格与库存 CAS 校验，不符则调 `/preview/{token}/release` 释放库存并记 `ABORTED_CAS` | `GUARD_CAS` |
 | F06 | 商品描述携带间接 Prompt 注入 | 提交前校验预算上限，超预算拦截并回补预占库存，高风险订单进入人工审批 | `GUARD_GATE` + `GUARD_CAS` |
@@ -65,17 +68,16 @@ agent-tx-guard/
 │   ├── client.py          # SupplierClient 协议与 httpx 客户端
 │   ├── gate.py            # 前置门禁与预算校验
 │   ├── idempotent.py      # 幂等锁、504 三态对账与僵尸锁恢复
-│   ├── approval.py        # 审批工单、乐观锁、CAS 复核与 Saga 释放
+│   ├── approval.py        # 审批工单、乐观锁、CAS 复核与补偿释放预占
 │   ├── offload.py         # 大返回体卸载、PrefixCacheGuard、ToolMessage 补齐与循环熔断
 │   ├── store.py           # GuardStore (PG 16 + SQLite WAL)
-│   ├── locks.py           # Redis 分布式锁 (SET NX PX + Lua) + 进程内锁回退
+│   ├── locks.py           # 锁后端：进程内锁（默认）/ Redis SET NX PX + Lua（可选）
 │   └── pipeline.py        # GuardPipeline 组装与统一工具分发
 ├── agent/                 # LangGraph 状态机、裸基线与各故障演示脚本
 ├── api/                   # FastAPI 审批与审计网关 (Port 8000)
 ├── ui/                    # Streamlit 看板 (Port 8501，纯 httpx)
 ├── eval/                  # M3 评测基准目录（占位，开发中）
 ├── tests/                 # 单元/集成测试、权限隔离测试、AST 边界检查与 AppTest
-├── notes/                 # 开发过程记录与各故障复盘笔记
 ├── init_roles_schemas.sql # PG 16 双 Schema 与三角色权限初始化脚本
 └── docker-compose.yml     # PostgreSQL 16 + Redis 7 编排
 ```
@@ -94,13 +96,14 @@ pip install -e ".[dev]"
 python -m agent.demo_f07_offload
 ```
 
-本地一次实测输出如下：
+本地运行输出如下（固定种子，结果可复现）。字节数是实际回传给模型的 UTF-8 紧凑 JSON 长度；tokens 来自内置的启发式估算器（`guard/offload.py::estimate_tokens`），不是真实 tokenizer；前缀复用率是本地按 64-token 分块做最长公共前缀的模拟，**不是 DeepSeek / OpenAI 的计费命中数据**：
 
 ```text
-📦 F07 大返回体卸载 : 裸返回 14,035 tokens → 摘要句柄 319 tokens (节省 97.73%)
-🔍 按需切片精准回查 : blob_id=blob_a87abada7785149a | query='LOT-00042' 命中 1 处
-⚡ Prefix Cache 命中: 动态前缀 0.0% (locked=False) → 字节锁死 88.6% (locked=True)
-🔁 F08 死循环熔断器 : 第 3 次同参重复调用触发 429 LOOP_BREAKER_TRIGGERED = True
+F07 回传给模型的字节数 : 原始 53,333 B → 摘要 1,212 B（UTF-8 紧凑 JSON）
+F07 估算 tokens      : 原始 14,035 → 摘要 319（内置启发式估算器，非真实 tokenizer）
+切片回查            : blob_id=blob_64b86d35823ce7d6 | query='LOT-00042' 命中 1 处
+前缀复用率（本地 64-token 块 LCP 模拟，非 API 计费数据）: 动态前缀 0.0% → 固定前缀 88.6%
+F08 同参重复调用熔断 : 第 3 次返回 429 LOOP_BREAKER_TRIGGERED = True
 ```
 
 ### 2. 启动完整服务（SQLite 模式，无需 Docker）
@@ -148,8 +151,18 @@ pytest -v -m pg_integration
 
 在无 Docker 的本地环境下，默认运行 `pytest -v` 结果为 **71 passed, 6 skipped**（6 个跳过项是依赖实时 PG 16 实例的 `pg_integration` 权限测试；本地会通过 SQLite `set_authorizer` 做同口径角色权限校验，以及 AST 层级依赖检查与 Streamlit `AppTest`）。
 
+GitHub Actions（`.github/workflows/ci.yml`）在 Ubuntu / Windows 上跑 `ruff` 与 `pytest`，并单独起一个 `postgres:16` 服务容器，用 `init_roles_schemas.sql` 初始化后执行这 6 个 `pg_integration` 测试（要求 6 个全部通过，不允许跳过）。
+
+## 已知限制
+
+- **F03 补发依赖查单结果可信**：504 后查单未查到就用原 `client_ref` 重试一次。沙盒里 F03 被设定为“请求确实没落地”，所以是安全的；真实环境中原请求可能仍在上游排队或延迟落库，而沙盒的 `supplier.orders` 刻意没有对 `client_ref` 建唯一约束，这种情况下补发可能产生两单。生产使用需要上游支持幂等键，或在超过上游处理超时后再二次查单，并配合事后对账。
+- **审批挂起默认不跨进程**：`graph_agent.py` 默认使用 LangGraph `MemorySaver`，进程重启后挂起的审批会丢失；可以注入 PG Checkpointer，但目前没有对应的测试。
+- **锁默认是进程内锁**：`gate` / `idempotent` 默认使用 `InProcessLockBackend`，Redis 后端需要手动注入（`build_lock_backend`），且 Redis 不可达时会静默退回进程内锁；Redis 锁没有续期和 fencing token，测试里使用的是 Fake Redis。真正防重复的兜底是账本上 `idempotency_key` 的唯一约束。
+- **数字口径**：tokens 与前缀复用率来自本地估算 / 模拟（见上文），不代表真实 API 计费；并发审批测试跑在 SQLite 上（库级写锁），不能代表数据库层面的高并发表现。
+- **评测尚未完成**：`eval/` 目前为空，M3 的基准评测和消融数据还没有产出。
+
 ## 计划
 
-- [x] M1：双 Schema 三角色隔离、确定性 Chaos 假商店、`PreCommitGate` / `IdempotentGuard` / `ApprovalCasGuard`、PG/SQLite 双仓储与 Redis 锁
+- [x] M1：双 Schema 三角色隔离、确定性 Chaos 假商店、`PreviewGateGuard` / `IdempotentOrderGuard` / `ApprovalCasGuard`、PG/SQLite 双仓储与可插拔锁后端（进程内 / Redis）
 - [x] M2：`ContextOffloadGuard`、`PrefixCacheGuard`、F08 补齐与循环熔断、LangGraph 防重放 HITL 状态机、FastAPI 网关与纯 HTTP Streamlit 看板
 - [ ] M3：`eval/` 60 题评测集、Pass@1 / Pass^3 对比与 4 开关消融实验数据
