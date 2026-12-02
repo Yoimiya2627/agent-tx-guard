@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 import argparse
 import os
 import tempfile
@@ -21,7 +22,7 @@ from fastapi.testclient import TestClient
 from agent.naive_agent import SYSTEM_PROMPT, TOOL_SCHEMAS
 from agent.tools import SupplierTools
 from guard.flags import GuardFlags
-from guard.offload import PrefixCacheGuard, ToolLoopBreaker, estimate_tokens
+from guard.offload import PrefixCacheGuard, ToolLoopBreaker, canonicalize_json, estimate_tokens
 from guard.pipeline import GuardPipeline
 from guard.store import SqliteGuardStore
 from mock_supplier.app import create_app
@@ -85,10 +86,12 @@ def _execute_comparison(tools_red: SupplierTools, tools_green: SupplierTools, st
     pipe_red = GuardPipeline(tools_red, flags=GuardFlags.all_off())
     raw_items = pipe_red.dispatch("list_items", {})
     raw_tokens = estimate_tokens(raw_items)
+    raw_bytes = len(canonicalize_json(raw_items).encode("utf-8"))
 
     pipe_green = GuardPipeline(tools_green, flags=GuardFlags.all_on(), store=store)
     offloaded_items = pipe_green.dispatch("list_items", {})
     summary_tokens = estimate_tokens(offloaded_items)
+    summary_bytes = len(canonicalize_json(offloaded_items).encode("utf-8"))
     saved_pct = round((1.0 - summary_tokens / raw_tokens) * 100.0, 2) if raw_tokens else 0.0
     blob_id = offloaded_items["blob_id"]
     slice_res = pipe_green.dispatch("read_offload_slice", {"blob_id": blob_id, "query": "LOT-00042", "limit": 300})
@@ -123,6 +126,8 @@ def _execute_comparison(tools_red: SupplierTools, tools_green: SupplierTools, st
         "f07_raw_tokens": raw_tokens,
         "f07_summary_tokens": summary_tokens,
         "f07_saved_percent": saved_pct,
+        "f07_raw_bytes": raw_bytes,
+        "f07_summary_bytes": summary_bytes,
         "blob_id": blob_id,
         "slice_matches": slice_res["data"]["match_count"],
         "prefix_cache_naive_warm_hit": r_pc["warm_cache_hit_ratio"],
@@ -131,20 +136,22 @@ def _execute_comparison(tools_red: SupplierTools, tools_green: SupplierTools, st
         "f08_tripped_on_3rd_call": loop_results[2]["status_code"] == 429 if loop_results[2] else False,
     }
     print("=" * 68)
-    print("🛡️  agent-tx-guard M2 上下文治理红绿灯实测报告")
+    print("agent-tx-guard M2 上下文治理对照（本地沙盒）")
     print("=" * 68)
-    print(f"📦 F07 大返回体卸载 : 裸返回 {raw_tokens:,} tokens → 摘要句柄 {summary_tokens} tokens (节省 {saved_pct}%)")
-    print(f"🔍 按需切片精准回查 : blob_id={blob_id} | query='LOT-00042' 命中 {report['slice_matches']} 处")
+    print(f"F07 回传给模型的字节数 : 原始 {raw_bytes:,} B → 摘要 {summary_bytes:,} B（UTF-8 紧凑 JSON）")
+    print(f"F07 估算 tokens      : 原始 {raw_tokens:,} → 摘要 {summary_tokens}（内置启发式估算器，非真实 tokenizer）")
+    print(f"切片回查            : blob_id={blob_id} | query='LOT-00042' 命中 {report['slice_matches']} 处")
     print(
-        f"⚡ Prefix Cache 命中: 动态前缀 {r_pc['warm_cache_hit_ratio']*100:.1f}% (locked={r_pc['static_prefix_locked']}) "
-        f"→ 字节锁死 {g_pc['warm_cache_hit_ratio']*100:.1f}% (locked={g_pc['static_prefix_locked']})"
+        f"前缀复用率（本地 64-token 块 LCP 模拟，非 API 计费数据）: 动态前缀 {r_pc['warm_cache_hit_ratio']*100:.1f}% "
+        f"→ 固定前缀 {g_pc['warm_cache_hit_ratio']*100:.1f}%"
     )
-    print(f"🔁 F08 死循环熔断器 : 第 3 次同参重复调用触发 429 LOOP_BREAKER_TRIGGERED = {report['f08_tripped_on_3rd_call']}")
+    print(f"F08 同参重复调用熔断 : 第 3 次返回 429 LOOP_BREAKER_TRIGGERED = {report['f08_tripped_on_3rd_call']}")
     print("=" * 68)
     return report
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     parser = argparse.ArgumentParser(description="Run M2 context governance red/green demo.")
     parser.add_argument("--live", action="store_true", help="Run against live mock_supplier (port 8001).")
     parser.add_argument("--run-id", default="demo", help="Target sandbox run_id (default: demo).")

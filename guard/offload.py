@@ -1,6 +1,6 @@
 """第 4 块核心护栏：大返回体上下文卸载 + Prefix Cache 字节级保护 + F08 轨迹/死循环防护（guard/offload.py）。
 
-严格对齐 SPEC.md §二.4 & §三（F07 / F08）：
+覆盖 F07 / F08：
 1. 大返回体卸载摘要化（ContextOffloadGuard，专治 F07 >50KB 巨型 JSON）：
    - 任何面向 LLM 上下文的工具返回体若估算 > 800 tokens，自动持久化至 `guard.offload_blobs`
      （PostgreSQL 16 / SQLite WAL / 内存降级），上下文内仅保留紧凑结构化摘要与 `blob_id` 切片句柄；
@@ -515,7 +515,7 @@ def _render_prompt_stream(
 
 
 class PrefixCacheGuard:
-    """Prefix Cache 字节级锁死与动态状态槽后置治理器（SPEC.md §二.4）。
+    """Prefix Cache 字节级锁死与动态状态槽后置治理器。
 
     核心约束：
     1. 索引 0 的 `system` 消息与规范化 `tools_schema` 在整个会话生命周期内保持字节级恒定；

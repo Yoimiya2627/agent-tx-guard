@@ -1,6 +1,6 @@
 """第 1 块核心护栏：端到端幂等 + 504/网络超时查单对账 + 僵死 IN_FLIGHT 自愈（guard/idempotent.py）
 
-核心机制（对齐 SPEC.md §二.2）：
+核心机制：
 1. 幂等键强绑定 `preview_token`（`prv:{preview_token}`；无预占时退回 `ref:{client_ref}`）；
 2. 跨交易复用 `client_ref` 冲突保护：
    - 同一交易重试（同 `idempotency_key`）精准命中 `SUCCEEDED` 快照返回，零双花；
@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -26,6 +27,8 @@ from typing import Any
 
 from guard.client import SupplierClient
 from guard.locks import InProcessLockBackend, LockBackend
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -297,9 +300,11 @@ class IdempotentOrderGuard:
 
     @staticmethod
     def _reject_client_ref_reused(client_ref: str, owner: LedgerRecord) -> dict[str, Any]:
-        print(
-            f"🚫 [幂等护栏拦截 409] client_ref={client_ref!r} 已被交易 {owner.idempotency_key!r} "
-            f"(state={owner.state}) 占用，拒绝跨凭证复用！"
+        logger.warning(
+            "client_ref reuse blocked (409): client_ref=%r owner=%r state=%s",
+            client_ref,
+            owner.idempotency_key,
+            owner.state,
         )
         return {
             "ok": False,
@@ -318,10 +323,10 @@ class IdempotentOrderGuard:
 
     def _handle_existing(self, rec: LedgerRecord) -> dict[str, Any]:
         if rec.state == "SUCCEEDED" and rec.response_snapshot is not None:
-            print(f"🛡️ [护栏命中缓存] {rec.idempotency_key} 已成单，直接返回原结果，禁止重复扣款！")
+            logger.info("idempotency hit: %s already succeeded, returning stored receipt", rec.idempotency_key)
             return rec.response_snapshot
         if rec.state == "UNKNOWN_NEEDS_REVIEW":
-            print(f"🚨 [护栏熔断] {rec.idempotency_key} 状态未知待人工核对，严禁重试！")
+            logger.warning("idempotency key %s is UNKNOWN_NEEDS_REVIEW, refusing retry", rec.idempotency_key)
             return {
                 "ok": False,
                 "status_code": 409,
@@ -379,7 +384,7 @@ class IdempotentOrderGuard:
         preview_token: str | None,
         reason: str = "reconciled_from_f02_false_timeout",
     ) -> dict[str, Any]:
-        print(f"🛡️ [护栏拦截超时] 严禁盲目重试！正在拿单号 {rec.client_ref!r} 向假商店查单对账...")
+        logger.warning("submit timed out, reconciling via lookup: client_ref=%r", rec.client_ref)
         try:
             lookup = self._tools.lookup_order_by_ref(rec.client_ref)
         except Exception as exc:
@@ -388,7 +393,7 @@ class IdempotentOrderGuard:
         # 情况 C（F04 双重超时）：连查单也失败了 -> 绝对不猜，挂起转人工！
         if not lookup["ok"]:
             self._save_state(rec, "UNKNOWN_NEEDS_REVIEW")
-            print("🚨 [对账失败 - F04 双重超时] 下单与查单均超时，已锁定为 UNKNOWN_NEEDS_REVIEW 转人工！")
+            logger.error("submit and lookup both timed out, marking UNKNOWN_NEEDS_REVIEW")
             return {
                 "ok": False,
                 "status_code": 504,
@@ -413,14 +418,11 @@ class IdempotentOrderGuard:
                 "guard_note": reason,
             }
             self._save_state(rec, "SUCCEEDED", reconciled)
-            print(
-                f"✅ [对账破案] 假商店已成单 (order_id={matched_order['order_id']})！"
-                "已拦截重复下单并直接返还原订单！"
-            )
+            logger.info("reconciled: order already exists (order_id=%s), returning original receipt", matched_order["order_id"])
             return reconciled
 
         # 情况 B（F03 真超时 / 崩溃前未扣款）：精确确认本次交易未成单 -> 刷新心跳并用原 client_ref 安全补发 1 次！
-        print("🔄 [对账破案 - F03 真超时] 查单确认本次交易未扣款，正在使用原单号安全补发 1 次...")
+        logger.info("lookup found no order, resubmitting once with original client_ref")
         self._touch_in_flight(rec)
         try:
             retry_res = self._tools.submit_order(

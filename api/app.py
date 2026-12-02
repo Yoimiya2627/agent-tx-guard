@@ -1,6 +1,6 @@
 """Agent 交易护栏与审批网关 API（api/app.py，端口 8000）。
 
-严格遵循 SPEC.md 单向依赖架构：
+单向依赖架构：
 - 仅依赖 `guard.*` 仓储/护栏并通过 `httpx` 访问 `mock_supplier`（8001）；
 - 严禁直接导入 `mock_supplier.db`，确保物理隔离防作弊；
 - 审批工单持久化绑定 `run_id`，跨会话拒绝补偿精确释放对应 `run_id` 的预占库存；

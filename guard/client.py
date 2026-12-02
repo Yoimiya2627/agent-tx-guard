@@ -1,6 +1,6 @@
 """Unidirectional HTTP client protocol & implementation for mock_supplier (guard/client.py).
 
-Architectural boundary (SPEC.md §一):
+Architectural boundary:
 - `guard` (Layer 3) must NEVER import `agent` (Layer 2) or `mock_supplier` (Layer 1).
 - All communication from `guard` to `mock_supplier` strictly traverses HTTP via `SupplierClient`.
 - Network timeouts and transport failures are mapped to structured error dicts so the

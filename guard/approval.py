@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from decimal import Decimal
 from typing import Any, Callable
 
 from guard.client import SupplierClient
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -193,10 +196,7 @@ class ApprovalCasGuard:
                 require_pending=True,
             )
             if updated is None:
-                print(
-                    f"🚫 [SQL 乐观锁拦截 409] ticket={ticket_id} 版本冲突，"
-                    f"拒绝过期/双击请求(expected_version={expected_version})！"
-                )
+                logger.warning("approval version conflict (409): ticket=%s expected_version=%s", ticket_id, expected_version)
                 return {
                     "ok": False,
                     "status_code": 409,
@@ -222,9 +222,12 @@ class ApprovalCasGuard:
             if live_ticket is None:
                 return {"ok": False, "status_code": 404, "error": f"ticket_not_found:{ticket_id}"}
             if live_ticket.version != expected_version or live_ticket.status != "PENDING":
-                print(
-                    f"🚫 [乐观锁拦截 409] ticket={ticket_id} 当前 version={live_ticket.version}, "
-                    f"status={live_ticket.status}，拒绝过期/双击请求(expected_version={expected_version})！"
+                logger.warning(
+                    "approval version conflict (409): ticket=%s live_version=%s status=%s expected_version=%s",
+                    ticket_id,
+                    live_ticket.version,
+                    live_ticket.status,
+                    expected_version,
                 )
                 return {
                     "ok": False,
@@ -461,14 +464,18 @@ class ApprovalCasGuard:
         if price_drifted or stock_depleted:
             reason = "price_drift" if price_drifted else "stock_drift"
             if price_drifted:
-                print(
-                    f"🛑 [CAS 熔断 - F05 涨价漂移] {sku} 锁单/审批价=${max_price}，"
-                    f"实时货架价已暴涨至 ${live_price}！立即中止扣款并补偿释放库存..."
+                logger.warning(
+                    "CAS check failed (price drift): sku=%s approved_price=%s live_price=%s; aborting and releasing preview",
+                    sku,
+                    max_price,
+                    live_price,
                 )
             else:
-                print(
-                    f"🛑 [CAS 熔断 - F05 库存售罄/漂移] {sku} 预占快照库存={snapshot_stock}，"
-                    f"实时货架库存已跌至 {live_stock} 件！立即中止扣款并补偿释放库存..."
+                logger.warning(
+                    "CAS check failed (stock drift): sku=%s snapshot_stock=%s live_stock=%s; aborting and releasing preview",
+                    sku,
+                    snapshot_stock,
+                    live_stock,
                 )
 
             release_info: dict[str, Any] = {}
@@ -512,9 +519,9 @@ class ApprovalCasGuard:
 
             restored = release_info.get("data", {}).get("current_stock", "?") if compensation_ok else "unknown"
             if compensation_ok:
-                print(f"♻️ [补偿回滚成功] 已释放预占凭证 {preview_token}，货架库存恢复至 {restored} 件！")
+                logger.info("preview released: token=%s restored_stock=%s", preview_token, restored)
             else:
-                print(f"⚠️ [补偿回滚失败] release_preview({preview_token}) 返回异常: {release_info}")
+                logger.error("preview release failed: token=%s info=%s", preview_token, release_info)
 
             if price_drifted:
                 msg = (

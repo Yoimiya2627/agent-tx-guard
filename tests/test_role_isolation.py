@@ -44,7 +44,7 @@ def _collect_top_level_imports(directory: Path) -> dict[str, set[str]]:
 
 
 def test_unidirectional_five_layer_imports_ast_audit() -> None:
-    """SPEC.md §一铁律：严格单向依赖，严禁 guard -> agent 循环依赖或跨层直连数据库！"""
+    """分层约束：单向依赖，禁止 guard -> agent 反向依赖或跨层直连数据库。"""
     # Layer 3: guard 绝不能反向导入 agent / mock_supplier / api / ui / eval
     guard_imports = _collect_top_level_imports(REPO_ROOT / "guard")
     for rel_path, mods in guard_imports.items():

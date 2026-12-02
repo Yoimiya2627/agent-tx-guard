@@ -1,6 +1,6 @@
 """假商店 HTTP 工具层（agent/tools.py）。
 
-严格遵循 SPEC.md 单向依赖边界：
+单向依赖边界：
 - 底层 `HttpSupplierClient` 位于 `guard/client.py`；
 - `agent.tools.SupplierTools` 作为向后兼容的薄包装导出，供 Agent 层与演示脚本使用。
 """

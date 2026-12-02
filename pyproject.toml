@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-tx-guard"
 version = "0.1.0"
-description = "LLM Agent write-operation reliability middleware and deterministic fault evaluation benchmark."
+description = "Write-operation guard middleware for tool-calling LLM agents (preview gate, timeout reconciliation, HITL approval, context offload) with a deterministic fault sandbox."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

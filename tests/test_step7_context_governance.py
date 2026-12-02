@@ -1,6 +1,6 @@
 """Step 7 / M2 自动化测试套件：上下文卸载、Prefix Cache 字节级保护、F08 防护、网关与看板（tests/test_step7_context_governance.py）。
 
-覆盖 SPEC.md §二.4 & §三（F07/F08）与 M2 全量交付契约：
+覆盖 F07/F08 与 M2 交付契约：
 1. F07 52KB 巨型 JSON 卸载红绿灯对照（GUARD_OFFLOAD=0 撑爆 vs GUARD_OFFLOAD=1 落库 guard.offload_blobs 瘦身 >96%）；
 2. 进程崩溃重启持久化回查（SqliteGuardStore WAL 跨进程 read_offload_slice 偏移分页与关键词检索）；
 3. 小返回体零开销直放、大批量订单/超大目录自适应摘要预算封顶、跨 session_id 隔离与切片限流；

@@ -1,6 +1,6 @@
 """Distributed lock abstraction for write-guard serialization (guard/locks.py).
 
-Implements SPEC.md M1 Redis locking discipline:
+Lock backends used by the guard:
 - `RedisDistributedLockBackend`: atomic `SET key token NX PX ttl_ms` acquisition +
   Lua compare-and-delete release (prevents a stalled worker from releasing another
   worker's lock after TTL expiry).

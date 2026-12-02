@@ -1,6 +1,6 @@
 """LangGraph 状态机编排与非阻塞 HITL 挂起/恢复（agent/graph_agent.py）
 
-严格对齐 SPEC.md §一 & §二，并采用「逐工具 Checkpoint + 独立审批节点」防重放设计：
+采用「逐工具 Checkpoint + 独立审批节点」防重放设计：
 1. 基于 `langgraph.graph.StateGraph` + Checkpointer（默认 `MemorySaver`，可注入 PG Checkpointer）；
 2. 默认通过 `GuardFlags.from_env()` 读取四独立护栏开关；
 3. 彻底消除多工具调用下 `interrupt()` 恢复重跑副作用与序号错移隐患：

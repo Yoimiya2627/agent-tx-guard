@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 import httpx
@@ -20,6 +21,7 @@ from guard.flags import GuardFlags
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     load_dotenv()
     base_url = os.getenv("SUPPLIER_BASE_URL", "http://127.0.0.1:8001").rstrip("/")
     admin_headers = {"X-Admin-Token": os.getenv("SUPPLIER_ADMIN_TOKEN", "admin-dev-token")}

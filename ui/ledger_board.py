@@ -1,6 +1,6 @@
 """agent-tx-guard M2 演示与审计看板（ui/ledger_board.py）。
 
-架构红线（SPEC.md §一）：
+架构约束：
 - 100% 纯 `httpx` 客户端，严禁导入 `mock_supplier` / `guard` / `agent` / `api` / `psycopg` / `sqlite3` / `langgraph`；
 - 假商店（`LEDGER_API_BASE_URL`, 端口 8001）仅执行只读 `GET /sandbox/{run_id}/snapshot`；
 - 审批决策、审计台账、大对象卸载切片回查与 15 秒红绿灯演练，全部经由护栏网关（`GUARD_API_BASE_URL`, 端口 8000）交互。

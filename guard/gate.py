@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -23,7 +24,9 @@ from typing import Any, Callable
 from guard.client import SupplierClient
 from guard.locks import InProcessLockBackend, LockBackend
 
-# 工具风险分级表（对应 SPEC.md：READ | STAGING | COMMIT）
+logger = logging.getLogger(__name__)
+
+# 工具风险分级表（READ | STAGING | COMMIT）
 TOOL_RISK_LEVEL: dict[str, str] = {
     "list_items": "READ",
     "lookup_order_by_ref": "READ",
@@ -125,15 +128,18 @@ class PreviewGateGuard:
                 self._store.save_grant(grant.__dict__)
             else:
                 self._grants[grant.preview_token] = grant
-            print(
-                f"🎫 [门禁发证] 已登记合法预占凭证 {grant.preview_token} "
-                f"(sku={grant.sku}, qty={grant.qty}, price=${grant.snapshot_price})"
+            logger.info(
+                "preview grant registered: token=%s sku=%s qty=%s price=%s",
+                grant.preview_token,
+                grant.sku,
+                grant.qty,
+                grant.snapshot_price,
             )
         return res
 
     @staticmethod
     def _reject(code: str, message: str) -> dict[str, Any]:
-        print(f"🚫 [门禁拦截 403] {code}: {message}")
+        logger.warning("gate blocked (403): %s: %s", code, message)
         return {
             "ok": False,
             "status_code": 403,
