@@ -33,6 +33,13 @@ dev = [
 where = ["."]
 include = ["mock_supplier*", "guard*", "agent*", "api*", "ui*"]
 
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+# Pin the rule set explicitly so newer ruff releases (which expand the default selection) do not change CI results.
+select = ["E4", "E7", "E9", "F"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
